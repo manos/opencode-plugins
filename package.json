@@ -1,0 +1,13 @@
+{
+  "name": "manos-opencode-plugins",
+  "private": true,
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "typecheck": "bun run --workspaces typecheck",
+    "test": "bun run --workspaces --if-present test",
+    "build": "bun run --workspaces build",
+    "check": "bun run typecheck && bun run test && bun run build"
+  }
+}

@@ -1,0 +1,55 @@
+{
+  "name": "opencode-archive-on-close",
+  "version": "0.1.1",
+  "description": "OpenCode Desktop plugin that automatically archives sessions when you close their tab",
+  "author": "Charlie Schluting",
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "opencode-v2",
+    "desktop",
+    "sidebar",
+    "tabs",
+    "archive"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/manos/opencode-plugins.git",
+    "directory": "packages/archive-on-close"
+  },
+  "bugs": {
+    "url": "https://github.com/manos/opencode-plugins/issues"
+  },
+  "homepage": "https://github.com/manos/opencode-plugins/tree/main/packages/archive-on-close#readme",
+  "type": "module",
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "exports": {
+    "./gui-experimental": "./dist/gui-experimental.cjs"
+  },
+  "files": [
+    "src",
+    "dist",
+    "assets",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "vite build",
+    "dev": "vite build --watch",
+    "typecheck": "tsc --noEmit",
+    "prepublishOnly": "bun run typecheck && bun run build"
+  },
+  "dependencies": {
+    "@opencode/plugin": "^2.4.3"
+  },
+  "devDependencies": {
+    "effect": "^4.1.0",
+    "solid-js": "^1.9.0",
+    "typescript": "^5.8.0",
+    "vite": "^7.0.0",
+    "vite-plugin-solid": "^2.11.0"
+  }
+}

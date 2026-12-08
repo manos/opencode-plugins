@@ -1,0 +1,73 @@
+name: Release package
+
+on:
+  push:
+    tags:
+      - "*@*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag (e.g. subagent-preview@0.1.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve tag and package directory
+        id: meta
+        shell: bash
+        run: |
+          tag="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          pkg_dir="${tag%@*}"
+          version="${tag#*@}"
+          if [ -z "$pkg_dir" ] || [ -z "$version" ] || [ "$pkg_dir" = "$tag" ]; then
+            echo "Invalid tag format '$tag'; expected '<package-dir>@<version>'" >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "pkg_dir=$pkg_dir" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - uses: oven-sh/setup-bun@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Verify package manifest version matches tag
+        shell: bash
+        run: |
+          dir="packages/${{ steps.meta.outputs.pkg_dir }}"
+          if [ ! -f "$dir/package.json" ]; then
+            echo "No package found at $dir" >&2
+            exit 1
+          fi
+          manifest_version="$(node -p "require('./$dir/package.json').version")"
+          if [ "$manifest_version" != "${{ steps.meta.outputs.version }}" ]; then
+            echo "Tag version '${{ steps.meta.outputs.version }}' does not match $dir/package.json version '$manifest_version'" >&2
+            exit 1
+          fi
+
+      - run: bun install --frozen-lockfile
+
+      - name: Typecheck, test, and build target package
+        working-directory: packages/${{ steps.meta.outputs.pkg_dir }}
+        run: |
+          bun run typecheck
+          bun run --if-present test
+          bun run build
+
+      - name: Publish to npm
+        working-directory: packages/${{ steps.meta.outputs.pkg_dir }}
+        run: npm publish --provenance --access public

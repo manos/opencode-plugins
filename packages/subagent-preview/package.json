@@ -1,0 +1,58 @@
+{
+  "name": "opencode-subagent-preview",
+  "version": "0.1.0",
+  "description": "OpenCode Desktop V2 plugin providing a collapsible preview of parallel subagents above the composer and in a dockable panel",
+  "author": "Charlie Schluting",
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "opencode-v2",
+    "desktop",
+    "subagents",
+    "composer-pill",
+    "preview"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/manos/opencode-plugins.git",
+    "directory": "packages/subagent-preview"
+  },
+  "bugs": {
+    "url": "https://github.com/manos/opencode-plugins/issues"
+  },
+  "homepage": "https://github.com/manos/opencode-plugins/tree/main/packages/subagent-preview#readme",
+  "type": "module",
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "exports": {
+    "./gui-experimental": "./dist/gui-experimental.cjs"
+  },
+  "files": [
+    "src",
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "vite build",
+    "dev": "vite build --watch",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "prepublishOnly": "bun run typecheck && bun test && bun run build"
+  },
+  "dependencies": {
+    "@opencode/plugin": "^2.4.3"
+  },
+  "devDependencies": {
+    "@opencode/client": "^2.4.3",
+    "@types/bun": "latest",
+    "@types/node": "^22.0.0",
+    "effect": "^4.1.0",
+    "solid-js": "^1.9.0",
+    "typescript": "^5.8.0",
+    "vite": "^7.0.0",
+    "vite-plugin-solid": "^2.11.0"
+  }
+}

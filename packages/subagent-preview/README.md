@@ -2,6 +2,8 @@
 
 OpenCode Desktop V2 plugin that adds a collapsible live preview of parallel subagents above the composer (`ComposerPill`) and in a dockable side/bottom panel.
 
+![Subagent preview composer pill and collapsible popover in OpenCode Desktop](assets/subagent-popover.png)
+
 ## What it does
 
 - **Composer pill above the prompt:** Appears when a session has 2 or more subagents (configurable to show for 1 too). Shows running/total counts with a pulsing indicator while active, or a done/stopped/failed summary once finished.

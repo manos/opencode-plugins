@@ -1,6 +1,6 @@
 {
   "name": "opencode-subagent-preview",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "OpenCode Desktop V2 plugin providing a collapsible preview of parallel subagents above the composer and in a dockable panel",
   "author": "Charlie Schluting",
   "keywords": [

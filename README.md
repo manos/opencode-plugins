@@ -6,10 +6,34 @@ Personal OpenCode Desktop V2 plugins, each published as an independent npm packa
 
 | Plugin | npm | What it does |
 | --- | --- | --- |
-| [archive-on-close](packages/archive-on-close/README.md) | [`opencode-archive-on-close`](https://www.npmjs.com/package/opencode-archive-on-close) | Automatically archives sessions when you close their sidebar tab (and unarchives on reopen). |
-| [tab-pr-status](packages/tab-pr-status/README.md) | [`opencode-tab-pr-status`](https://www.npmjs.com/package/opencode-tab-pr-status) | Colored GitHub PR merge/CI status icons on sidebar tabs with a multi-PR hover popover. |
-| [prompt-suggest](packages/prompt-suggest/README.md) | [`opencode-prompt-suggest`](https://www.npmjs.com/package/opencode-prompt-suggest) | Fast Codex-style next-prompt ghost-text suggestions in the Desktop composer (`Tab` to accept). |
-| [subagent-preview](packages/subagent-preview/README.md) | [`opencode-subagent-preview`](https://www.npmjs.com/package/opencode-subagent-preview) | Collapsible live preview of parallel subagents above the composer and in a dockable panel. |
+| [archive-on-close](#archive-on-close) | [`opencode-archive-on-close`](https://www.npmjs.com/package/opencode-archive-on-close) | Automatically archives sessions when you close their sidebar tab (and unarchives on reopen). |
+| [tab-pr-status](#tab-pr-status) | [`opencode-tab-pr-status`](https://www.npmjs.com/package/opencode-tab-pr-status) | Colored GitHub PR merge/CI status icons on sidebar tabs with a multi-PR hover popover. |
+| [prompt-suggest](#prompt-suggest) | [`opencode-prompt-suggest`](https://www.npmjs.com/package/opencode-prompt-suggest) | Fast Codex-style next-prompt ghost-text suggestions in the Desktop composer (`Tab` to accept). |
+| [subagent-preview](#subagent-preview) | [`opencode-subagent-preview`](https://www.npmjs.com/package/opencode-subagent-preview) | Collapsible live preview of parallel subagents above the composer and in a dockable panel. |
+
+### archive-on-close
+
+Automatically archives root sessions when you close their sidebar tab and restores them if you reopen via `Cmd+Shift+T` or Session Search, with a setting to skip still-running sessions. ([README](packages/archive-on-close/README.md) · [npm](https://www.npmjs.com/package/opencode-archive-on-close))
+
+![Archive on close settings in OpenCode Desktop](packages/archive-on-close/assets/settings.png)
+
+### tab-pr-status
+
+Adds a color-coded GitHub PR status icon (red, yellow, green, grey, or purple) and multi-PR count to each sidebar tab, with a hover popover listing every PR created in the session. ([README](packages/tab-pr-status/README.md) · [npm](https://www.npmjs.com/package/opencode-tab-pr-status))
+
+![Sidebar tabs with colored PR status icons and multi-PR hover popover](packages/tab-pr-status/assets/sidebar-popover.png)
+
+### prompt-suggest
+
+Shows Codex-style next-prompt ghost text in the empty composer after each assistant reply (`Tab` to accept into your draft without sending, `Esc` to dismiss), using auto or any enabled model. ([README](packages/prompt-suggest/README.md) · [npm](https://www.npmjs.com/package/opencode-prompt-suggest))
+
+![Next-prompt ghost text suggestion with Tab hint in the OpenCode Desktop composer](packages/prompt-suggest/assets/composer-ghost.png)
+
+### subagent-preview
+
+Adds a live composer pill and collapsible popover for parallel subagents showing status, elapsed timers, recent tool calls, and output tails, plus a dockable side/bottom panel (`/subagents`). ([README](packages/subagent-preview/README.md) · [npm](https://www.npmjs.com/package/opencode-subagent-preview))
+
+![Subagent preview composer pill and collapsible popover in OpenCode Desktop](packages/subagent-preview/assets/subagent-popover.png)
 
 ## Install
 

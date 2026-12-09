@@ -12,6 +12,7 @@ import {
   type ModelRef,
 } from "./models"
 import { buildSuggestionPrompt, collectRecentTurns, parseSuggestion } from "./prompt"
+import { withGenerateRetry } from "./retry"
 import css from "./styles.css?inline"
 
 const Prefs = Schema.Struct({
@@ -149,6 +150,11 @@ export default Plugin.define({
       const sessionId = session.id
       const server = session.server
 
+      if (manual) {
+        suggestions.delete(sessionKey)
+        shownErrors.clear()
+      }
+
       try {
         const msgResponse = await server.client.message.list(
           { sessionID: sessionId, limit: 30, order: "desc" },
@@ -178,12 +184,12 @@ export default Plugin.define({
         }
 
         let models = untrack(() => catalog())
-        if (models.length === 0) {
+        const sessionModel = untrack(() => composer.model())
+        if (models.length === 0 || (manual && !resolveTargetModel(models, sessionModel?.providerID))) {
           models = await loadCatalog(server.id)
           if (controller.signal.aborted) return
         }
 
-        const sessionModel = untrack(() => composer.model())
         const target = resolveTargetModel(models, sessionModel?.providerID)
         if (!target) {
           setStatusLine("No enabled text model available")
@@ -202,15 +208,20 @@ export default Plugin.define({
         }
 
         const startedAt = Date.now()
-        const generated = await server.client.experimental.generate.text(
-          {
-            model: { providerID: target.providerID, id: target.id },
-            prompt,
-          },
-          { signal: controller.signal },
+        const generated = await withGenerateRetry(
+          () =>
+            server.client.experimental.generate.text(
+              {
+                model: { providerID: target.providerID, id: target.id },
+                prompt,
+              },
+              { signal: controller.signal },
+            ),
+          { manual, signal: controller.signal },
         )
         if (controller.signal.aborted) return
 
+        shownErrors.clear()
         const elapsedMs = Date.now() - startedAt
         const parsed = parseSuggestion(generated.text ?? "")
         const modelLabel = formatModelKey(target)

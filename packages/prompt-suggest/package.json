@@ -1,6 +1,6 @@
 {
   "name": "opencode-prompt-suggest",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "OpenCode Desktop V2 plugin for fast, reliable Codex-style next-prompt ghost-text suggestions (Tab to accept)",
   "author": "Charlie Schluting",
   "keywords": [

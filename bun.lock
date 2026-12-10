@@ -19,9 +19,25 @@
         "vite-plugin-solid": "^2.11.0",
       },
     },
+    "packages/desktop-notify": {
+      "name": "opencode-desktop-notify",
+      "version": "0.1.0",
+      "dependencies": {
+        "@opencode/plugin": "^2.4.3",
+      },
+      "devDependencies": {
+        "@types/bun": "latest",
+        "@types/node": "^22.0.0",
+        "effect": "^4.1.0",
+        "solid-js": "^1.9.0",
+        "typescript": "^5.8.0",
+        "vite": "^7.0.0",
+        "vite-plugin-solid": "^2.11.0",
+      },
+    },
     "packages/prompt-suggest": {
       "name": "opencode-prompt-suggest",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "dependencies": {
         "@opencode/plugin": "^2.4.3",
       },
@@ -37,7 +53,7 @@
     },
     "packages/subagent-preview": {
       "name": "opencode-subagent-preview",
-      "version": "0.1.0",
+      "version": "0.1.2",
       "dependencies": {
         "@opencode/plugin": "^2.4.3",
       },
@@ -605,6 +621,8 @@
     "open": ["open@11.0.4", "", { "dependencies": { "default-browser": "^5.5.1", "define-lazy-prop": "^3.0.0", "is-in-ssh": "^1.0.0", "is-inside-container": "^1.0.0", "powershell-utils": "^0.2.1", "wsl-utils": "^1.0.0" } }, "sha512-++Zlftm0kVLPmzC06t6epuWmcRMDbI4z5P3NNX979WA/k23+NtSOynEGzsVfZwguKw2mi5umVgnBlJQMwRz4Pg=="],
 
     "opencode-archive-on-close": ["opencode-archive-on-close@workspace:packages/archive-on-close"],
+
+    "opencode-desktop-notify": ["opencode-desktop-notify@workspace:packages/desktop-notify"],
 
     "opencode-prompt-suggest": ["opencode-prompt-suggest@workspace:packages/prompt-suggest"],
 

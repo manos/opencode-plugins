@@ -1,0 +1,60 @@
+{
+  "name": "opencode-desktop-notify",
+  "version": "0.1.0",
+  "description": "OpenCode Desktop V2 plugin providing a native desktop_notify agent tool and RPC that fires real OpenCode OS notifications with click-to-focus session switching",
+  "author": "Charlie Schluting",
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "opencode-v2",
+    "desktop",
+    "notifications",
+    "macos",
+    "electron",
+    "tool"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/manos/opencode-plugins.git",
+    "directory": "packages/desktop-notify"
+  },
+  "bugs": {
+    "url": "https://github.com/manos/opencode-plugins/issues"
+  },
+  "homepage": "https://github.com/manos/opencode-plugins/tree/main/packages/desktop-notify#readme",
+  "type": "module",
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./rpc": "./src/rpc.ts",
+    "./gui-experimental": "./dist/gui-experimental.cjs"
+  },
+  "files": [
+    "src",
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "vite build",
+    "dev": "vite build --watch",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "prepublishOnly": "bun run typecheck && bun test && bun run build"
+  },
+  "dependencies": {
+    "@opencode/plugin": "^2.4.3"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "@types/node": "^22.0.0",
+    "effect": "^4.1.0",
+    "solid-js": "^1.9.0",
+    "typescript": "^5.8.0",
+    "vite": "^7.0.0",
+    "vite-plugin-solid": "^2.11.0"
+  }
+}

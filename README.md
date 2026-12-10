@@ -10,6 +10,7 @@ Personal OpenCode Desktop V2 plugins, each published as an independent npm packa
 | [tab-pr-status](#tab-pr-status) | [`opencode-tab-pr-status`](https://www.npmjs.com/package/opencode-tab-pr-status) | Colored GitHub PR merge/CI status icons on sidebar tabs with a multi-PR hover popover. |
 | [prompt-suggest](#prompt-suggest) | [`opencode-prompt-suggest`](https://www.npmjs.com/package/opencode-prompt-suggest) | Fast Codex-style next-prompt ghost-text suggestions in the Desktop composer (`Tab` to accept). |
 | [subagent-preview](#subagent-preview) | [`opencode-subagent-preview`](https://www.npmjs.com/package/opencode-subagent-preview) | Collapsible live preview of parallel subagents above the composer and in a dockable panel. |
+| [desktop-notify](#desktop-notify) | [`opencode-desktop-notify`](https://www.npmjs.com/package/opencode-desktop-notify) | Native `desktop_notify` agent tool and RPC with real OpenCode OS notifications and click-to-focus session switching. |
 
 ### archive-on-close
 
@@ -35,6 +36,10 @@ Adds a live composer pill and collapsible popover for parallel subagents showing
 
 ![Subagent preview composer pill and collapsible popover in OpenCode Desktop](packages/subagent-preview/assets/subagent-popover.png)
 
+### desktop-notify
+
+Adds a native `desktop_notify` tool and RPC that posts real OpenCode OS notifications (never Script Editor / `osascript`) and focuses the originating session when clicked, with settings for always-show-when-focused and sound. ([README](packages/desktop-notify/README.md) · [npm](https://www.npmjs.com/package/opencode-desktop-notify))
+
 ## Install
 
 Install only the plugins you want:
@@ -44,6 +49,7 @@ opencode plugin add opencode-archive-on-close@latest
 opencode plugin add opencode-tab-pr-status@latest
 opencode plugin add opencode-prompt-suggest@latest
 opencode plugin add opencode-subagent-preview@latest
+opencode plugin add opencode-desktop-notify@latest
 ```
 
 Or install directly from a GitHub subdirectory:

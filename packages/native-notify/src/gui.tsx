@@ -146,7 +146,7 @@ export default Plugin.define({
     }))
 
     ctx.add(SettingsPage, {
-      id: "desktop-notify",
+      id: "native-notify",
       page: "general",
       get title() {
         return ctx.t("settings.section")
@@ -154,25 +154,25 @@ export default Plugin.define({
       get entries() {
         return [
           {
-            id: "desktop-notify-enabled",
+            id: "native-notify-enabled",
             title: ctx.t("settings.enabled.title"),
             description: ctx.t("settings.enabled.description"),
             keywords: "notification notify desktop alert osascript banner",
           },
           {
-            id: "desktop-notify-focused",
+            id: "native-notify-focused",
             title: ctx.t("settings.focused.title"),
             description: ctx.t("settings.focused.description"),
             keywords: "notification focused always show banner toast",
           },
           {
-            id: "desktop-notify-sound",
+            id: "native-notify-sound",
             title: ctx.t("settings.sound.title"),
             description: ctx.t("settings.sound.description"),
             keywords: "notification sound chime audio silent",
           },
           {
-            id: "desktop-notify-test",
+            id: "native-notify-test",
             title: ctx.t("settings.test.title"),
             description: ctx.t("settings.test.description"),
             keywords: "notification test preview",
@@ -182,7 +182,7 @@ export default Plugin.define({
       render: () => (
         <ui.SettingsSection title={ctx.t("settings.section")}>
           <ui.SettingsRow
-            id="desktop-notify-enabled"
+            id="native-notify-enabled"
             title={ctx.t("settings.enabled.title")}
             description={ctx.t("settings.enabled.description")}
           >
@@ -198,7 +198,7 @@ export default Plugin.define({
             />
           </ui.SettingsRow>
           <ui.SettingsRow
-            id="desktop-notify-focused"
+            id="native-notify-focused"
             title={ctx.t("settings.focused.title")}
             description={ctx.t("settings.focused.description")}
           >
@@ -214,7 +214,7 @@ export default Plugin.define({
             />
           </ui.SettingsRow>
           <ui.SettingsRow
-            id="desktop-notify-sound"
+            id="native-notify-sound"
             title={ctx.t("settings.sound.title")}
             description={ctx.t("settings.sound.description")}
           >
@@ -230,7 +230,7 @@ export default Plugin.define({
             />
           </ui.SettingsRow>
           <ui.SettingsRow
-            id="desktop-notify-test"
+            id="native-notify-test"
             title={ctx.t("settings.test.title")}
             description={ctx.t("settings.test.description")}
           >

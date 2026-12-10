@@ -19,8 +19,8 @@
         "vite-plugin-solid": "^2.11.0",
       },
     },
-    "packages/desktop-notify": {
-      "name": "opencode-desktop-notify",
+    "packages/native-notify": {
+      "name": "opencode-native-notify",
       "version": "0.1.0",
       "dependencies": {
         "@opencode/plugin": "^2.4.3",
@@ -622,7 +622,7 @@
 
     "opencode-archive-on-close": ["opencode-archive-on-close@workspace:packages/archive-on-close"],
 
-    "opencode-desktop-notify": ["opencode-desktop-notify@workspace:packages/desktop-notify"],
+    "opencode-native-notify": ["opencode-native-notify@workspace:packages/native-notify"],
 
     "opencode-prompt-suggest": ["opencode-prompt-suggest@workspace:packages/prompt-suggest"],
 

@@ -1,4 +1,4 @@
-# opencode-desktop-notify
+# opencode-native-notify
 
 OpenCode Desktop V2 plugin that adds a native `desktop_notify` agent tool and RPC so notifications come directly from OpenCode Desktop instead of `osascript` / Script Editor. Clicking a notification brings OpenCode Desktop to the front and opens the exact session that sent it.
 
@@ -9,18 +9,18 @@ OpenCode Desktop V2 plugin that adds a native `desktop_notify` agent tool and RP
 - **Always-show support:** Displays OS banners even when automatic per-turn banners are off in OpenCode's Settings > Notifications, and optionally even while OpenCode is already focused.
 - **Multi-window deduplication:** Deduplicates notifications in the main process by event ID so multiple OpenCode windows never double-notify.
 - **Configurable in Settings:** Toggle enabled state, always-show-when-focused, default sound, and send a test notification under **Settings > General > Desktop notifications** (or via Command Palette: `Send test desktop notification`).
-- **Scriptable via RPC:** Exposes the `desktop-notify` RPC `send` method so external scripts or background jobs can also trigger native OpenCode notifications.
+- **Scriptable via RPC:** Exposes the `native-notify` RPC `send` method so external scripts or background jobs can also trigger native OpenCode notifications.
 
 ## Install
 
 ```sh
-opencode plugin add opencode-desktop-notify@latest
+opencode plugin add opencode-native-notify@latest
 ```
 
 Or install directly from GitHub:
 
 ```sh
-opencode plugin add 'github:manos/opencode-plugins#main::path:packages/desktop-notify'
+opencode plugin add 'github:manos/opencode-plugins#main::path:packages/native-notify'
 ```
 
 Or clone the monorepo and point `~/.config/opencode/opencode.json(c)` at the local directory:
@@ -29,7 +29,7 @@ Or clone the monorepo and point `~/.config/opencode/opencode.json(c)` at the loc
 {
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
-    "/path/to/opencode-plugins/packages/desktop-notify"
+    "/path/to/opencode-plugins/packages/native-notify"
   ]
 }
 ```

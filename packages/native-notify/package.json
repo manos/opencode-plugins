@@ -1,5 +1,5 @@
 {
-  "name": "opencode-desktop-notify",
+  "name": "opencode-native-notify",
   "version": "0.1.0",
   "description": "OpenCode Desktop V2 plugin providing a native desktop_notify agent tool and RPC that fires real OpenCode OS notifications with click-to-focus session switching",
   "author": "Charlie Schluting",
@@ -16,12 +16,12 @@
   "repository": {
     "type": "git",
     "url": "git+https://github.com/manos/opencode-plugins.git",
-    "directory": "packages/desktop-notify"
+    "directory": "packages/native-notify"
   },
   "bugs": {
     "url": "https://github.com/manos/opencode-plugins/issues"
   },
-  "homepage": "https://github.com/manos/opencode-plugins/tree/main/packages/desktop-notify#readme",
+  "homepage": "https://github.com/manos/opencode-plugins/tree/main/packages/native-notify#readme",
   "type": "module",
   "license": "MIT",
   "publishConfig": {

@@ -28,7 +28,7 @@ export const ToastFallbackEvent = Schema.Struct({
 })
 
 export const DesktopNotifyIpc = Ipc.define({
-  id: "desktop-notify",
+  id: "native-notify",
   methods: {
     show: {
       input: ShowNotificationInput,

@@ -1,7 +1,7 @@
 import { Rpc } from "@opencode/plugin/rpc"
 
 export const DesktopNotifyRpc = Rpc.define({
-  id: "desktop-notify",
+  id: "native-notify",
   methods: {
     send: {
       input: {

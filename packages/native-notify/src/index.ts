@@ -2,7 +2,7 @@ import { Plugin } from "@opencode/plugin"
 import { setupDesktopNotifyServer } from "./server"
 
 export default Plugin.define({
-  id: "desktop-notify",
+  id: "native-notify",
   async setup(ctx) {
     return setupDesktopNotifyServer({
       rpc: {

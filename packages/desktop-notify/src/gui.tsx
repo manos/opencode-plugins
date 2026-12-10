@@ -34,7 +34,8 @@ export default Plugin.define({
       "settings.sound.title": "Play notification sound",
       "settings.sound.description": "Play the system notification sound by default unless overridden by the caller",
       "settings.test.title": "Test notification",
-      "settings.test.description": "Send a native OpenCode notification linked to the current session",
+      "settings.test.description":
+        "Send a native OpenCode notification linked to the current session (on macOS, ensure System Settings > Notifications > OpenCode is enabled)",
       "settings.test.button": "Send test",
       "command.test": "Send test desktop notification",
       "test.title": "OpenCode Desktop Notify",
@@ -84,7 +85,8 @@ export default Plugin.define({
             return
           }
           // Fall through when OS notifications are unsupported in Electron main.
-        } catch {
+        } catch (err) {
+          console.error("[desktop-notify] main IPC show failed", err)
           // Fall back to OpenCode's window notification API if main IPC is unavailable.
         }
       }
@@ -108,20 +110,20 @@ export default Plugin.define({
     async function sendTestNotification() {
       const current = ctx.sessions.current()
       const server = current?.server ?? ctx.servers.get("sidecar")
+      const client = server?.connected ? server.client : ctx.client
       const title = ctx.t("test.title")
       const body = ctx.t("test.body")
 
-      if (server && server.connected) {
-        try {
-          await server.client.rpc(DesktopNotifyRpc).send({
-            title,
-            body,
-            ...(current ? { sessionID: current.id } : {}),
-          })
-          return
-        } catch {
-          // Fall back to direct delivery if the server RPC is temporarily unreachable.
-        }
+      try {
+        await client.rpc(DesktopNotifyRpc).send({
+          title,
+          body,
+          ...(current ? { sessionID: current.id } : {}),
+        })
+        return
+      } catch (err) {
+        console.error("[desktop-notify] RPC send failed", err)
+        // Fall back to direct delivery if the server RPC is temporarily unreachable.
       }
 
       await deliverNotification(server?.id ?? "sidecar", {
@@ -278,10 +280,23 @@ export default Plugin.define({
   },
   main(ctx) {
     let provider: ReturnType<typeof ctx.provide<typeof DesktopNotifyIpc.spec>> | undefined
+    ctx.log.write("debug", "desktop-notify main started", {
+      supported: Notification.isSupported(),
+      windows: ctx.windows.list().length,
+    })
 
     const dispatcher = new DesktopNotificationDispatcher({
       isSupported: () => Notification.isSupported(),
-      createNotification: (options) => new Notification(options),
+      createNotification: (options) => {
+        const n = new Notification(options)
+        n.on("failed", (...args) =>
+          ctx.log.write("warn", "desktop-notify OS notification failed", {
+            title: options.title,
+            error: String(args[1] ?? args[0] ?? ""),
+          }),
+        )
+        return n
+      },
       focusApp: () => {
         try {
           app.focus({ steal: true })
@@ -301,7 +316,16 @@ export default Plugin.define({
     })
 
     provider = ctx.provide(DesktopNotifyIpc, {
-      show: (input, caller) => dispatcher.show(input, caller.window),
+      show: (input, caller) => {
+        const result = dispatcher.show(input, caller.window)
+        ctx.log.write("debug", "desktop-notify show", {
+          id: input.id,
+          window: caller.window,
+          reason: result.reason,
+          shown: result.shown,
+        })
+        return result
+      },
     })
 
     return () => {

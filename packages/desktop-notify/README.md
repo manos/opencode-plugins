@@ -45,4 +45,6 @@ bun run build
 
 Run `bun run dev` (`vite build --watch`) while editing; OpenCode Desktop reloads the GUI bundle automatically on rebuild.
 
+> Note: On macOS, make sure **System Settings > Notifications > OpenCode** has **Allow Notifications** enabled, or macOS will silently drop banners.
+>
 > Note: OpenCode's `./gui-experimental` plugin API is experimental and may change between Desktop releases.

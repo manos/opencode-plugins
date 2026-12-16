@@ -73,6 +73,7 @@ const setup: Plugin.Setup<typeof definition> = (ctx) => {
       background: session.background,
       source: createDataSource(data),
       includeCompleted: ctx.stores.prefs.value.includeCompleted,
+      sort: ctx.stores.prefs.value.sort,
     })
 
     let finishedSynced = 0

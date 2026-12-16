@@ -10,6 +10,7 @@ import {
   formatToolSummary,
   partitionVisibleSubagents,
   resolveInitialExpanded,
+  subagentTimestamp,
   type SubagentDataSource,
 } from "../src/subagents"
 
@@ -299,6 +300,74 @@ describe("partitionVisibleSubagents", () => {
 })
 
 describe("collectSubagents", () => {
+  const history = {
+    rootSessionId: "root",
+    background: [],
+    includeCompleted: true,
+    now: 10_000,
+    source: makeSource({
+      sessions: [
+        makeSession({
+          id: "failed",
+          parentID: "root",
+          outcome: "failed",
+          time: { created: 1_000, idle: 3_000, updated: 9_000 },
+        }),
+        makeSession({ id: "recent", parentID: "root", time: { created: 7_000, updated: 8_000 } }),
+        makeSession({ id: "first", parentID: "root", time: { created: 1_000, updated: 1_500 } }),
+        makeSession({
+          id: "stopped",
+          parentID: "root",
+          outcome: "interrupted",
+          time: { created: 1_000, idle: 6_000, updated: 6_000 },
+        }),
+        makeSession({ id: "active", parentID: "root", time: { created: 500, busy: 9_500, updated: 9_500 } }),
+      ],
+      statuses: { active: "running" },
+    }),
+  }
+
+  test("an old failure updated later cannot displace the newest finish from limited history", () => {
+    const { visible } = partitionVisibleSubagents(collectSubagents(history), { maxFinished: 1, showAll: false })
+    expect(visible.map((row) => row.id)).toEqual(["active", "recent"])
+  })
+
+  test("changing sort before session data arrives cannot manufacture a new start time", () => {
+    const background: BackgroundTask[] = [{ type: "subagent", id: "pending", label: "Starting" }]
+    const pending = { ...history, source: makeSource({}), background }
+    expect(subagentTimestamp(collectSubagents(pending)[0])).toBeUndefined()
+    expect(subagentTimestamp(collectSubagents({ ...pending, now: 15_000, sort: "duration" })[0])).toBeUndefined()
+    const session = makeSession({ id: "pending", time: { created: 8_000, busy: 9_000, updated: 12_000 } })
+    const [loaded] = collectSubagents({ ...pending, source: makeSource({ sessions: [session] }) })
+    expect(subagentTimestamp(loaded)).toBe(9_000)
+    expect(computeElapsedMs(loaded, 15_000)).toBe(6_000)
+  })
+
+  test("keeps active runs first while sorting by finish, status or elapsed duration", () => {
+    const orders = {
+      newest: ["active", "recent", "stopped", "failed", "first"],
+      oldest: ["active", "first", "failed", "stopped", "recent"],
+      status: ["active", "failed", "stopped", "recent", "first"],
+      duration: ["active", "stopped", "failed", "recent", "first"],
+    }
+    for (const sort of ["newest", "oldest", "status", "duration"] as const) {
+      expect(collectSubagents({ ...history, sort }).map((row) => row.id)).toEqual(orders[sort])
+    }
+  })
+
+  test("sorts active runs by busy time and breaks ties consistently", () => {
+    const source = makeSource({
+      sessions: [
+        makeSession({ id: "b", parentID: "root", time: { created: 100, busy: 500, updated: 800 } }),
+        makeSession({ id: "a", parentID: "root", time: { created: 100, busy: 500, updated: 800 } }),
+        makeSession({ id: "c", parentID: "root", time: { created: 50, busy: 600, updated: 700 } }),
+      ],
+      statuses: { a: "running", b: "running", c: "running" },
+    })
+    expect(collectSubagents({ ...history, source }).map((row) => row.id)).toEqual(["c", "a", "b"])
+    expect(collectSubagents({ ...history, source, sort: "duration" }).map((row) => row.id)).toEqual(["a", "b", "c"])
+  })
+
   test("discovers direct, nested, and background subagents while skipping root, archived, and shells", () => {
     const root = makeSession({ id: "ses_root", title: "Root" })
     const childDone = makeSession({
@@ -351,7 +420,7 @@ describe("collectSubagents", () => {
       now: 12_500,
     })
 
-    expect(result.map((item) => item.id)).toEqual(["ses_bg_only", "ses_c2", "ses_gc1", "ses_c1"])
+    expect(result.map((item) => item.id)).toEqual(["ses_bg_only", "ses_c2", "ses_c1", "ses_gc1"])
     expect(result.find((item) => item.id === "ses_c2")?.state).toBe("running")
     expect(computeElapsedMs(result.find((item) => item.id === "ses_c2")!, 12_500)).toBe(10_000)
     expect(result.find((item) => item.id === "ses_gc1")?.depth).toBe(1)

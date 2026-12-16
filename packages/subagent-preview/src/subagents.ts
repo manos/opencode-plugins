@@ -2,6 +2,8 @@ import type { SessionInfo, SessionMessageAssistant, SessionMessageAssistantTool,
 import type { BackgroundTask, ComposerPillTone } from "@opencode/plugin/gui"
 
 export type SubagentState = "running" | "done" | "failed" | "interrupted"
+export const SUBAGENT_SORTS = ["newest", "oldest", "status", "duration"] as const
+export type SubagentSort = (typeof SUBAGENT_SORTS)[number]
 
 export interface SubagentToolEntry {
   readonly id: string
@@ -44,6 +46,7 @@ export interface CollectSubagentsInput {
   readonly background: readonly BackgroundTask[]
   readonly source: SubagentDataSource
   readonly includeCompleted: boolean
+  readonly sort?: SubagentSort
   readonly now?: number
 }
 
@@ -313,8 +316,12 @@ const STATE_RANK: Record<SubagentState, number> = {
   done: 3,
 }
 
+export function subagentTimestamp(item: SubagentItem): number {
+  return item.finishedAt ?? item.startedAt
+}
+
 export function collectSubagents(input: CollectSubagentsInput): SubagentItem[] {
-  const { rootSessionId, background, source, includeCompleted } = input
+  const { rootSessionId, background, source, includeCompleted, sort = "newest" } = input
   const fallbackNow = input.now ?? Date.now()
 
   const bgSubagents = new Map<string, BackgroundTask>()
@@ -384,9 +391,15 @@ export function collectSubagents(input: CollectSubagentsInput): SubagentItem[] {
   }
 
   items.sort((a, b) => {
-    const rankDiff = STATE_RANK[a.state] - STATE_RANK[b.state]
-    if (rankDiff !== 0) return rankDiff
-    if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt
+    if (a.state !== b.state && (sort === "status" || a.state === "running" || b.state === "running")) {
+      return STATE_RANK[a.state] - STATE_RANK[b.state]
+    }
+    if (sort === "duration") {
+      const elapsed = computeElapsedMs(b, fallbackNow) - computeElapsedMs(a, fallbackNow)
+      if (elapsed !== 0) return elapsed
+    }
+    const byTime = subagentTimestamp(b) - subagentTimestamp(a)
+    if (byTime !== 0) return sort === "oldest" ? -byTime : byTime
     if (b.createdAt !== a.createdAt) return b.createdAt - a.createdAt
     return a.id.localeCompare(b.id)
   })

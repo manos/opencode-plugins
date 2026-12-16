@@ -1,11 +1,13 @@
 import { Schema } from "effect"
 import { Plugin, Store } from "@opencode/plugin/gui"
 import running from "./icons/running.svg?raw"
+import { SUBAGENT_SORTS } from "./subagents"
 
 const Prefs = Schema.Struct({
   enabled: Schema.Boolean,
   includeCompleted: Schema.Boolean,
   showWhenSingle: Schema.Boolean,
+  sort: Schema.Literals(SUBAGENT_SORTS),
 })
 
 export const definition = Plugin.define({
@@ -15,6 +17,7 @@ export const definition = Plugin.define({
       enabled: true,
       includeCompleted: true,
       showWhenSingle: false,
+      sort: "newest",
     }),
   },
   i18n: {

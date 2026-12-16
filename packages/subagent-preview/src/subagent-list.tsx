@@ -7,8 +7,11 @@ import {
   formatDuration,
   partitionVisibleSubagents,
   resolveInitialExpanded,
+  SUBAGENT_SORTS,
+  subagentTimestamp,
   type SubagentDataSource,
   type SubagentItem,
+  type SubagentSort,
   type SubagentToolEntry,
 } from "./subagents"
 
@@ -23,6 +26,18 @@ type ServerData = MountedSession["server"]["data"]
 
 const MAX_SYNC_DEPTH = 3
 const DEFAULT_MAX_FINISHED = 6
+const SORT_LABELS: Record<SubagentSort, string> = {
+  newest: "Newest",
+  oldest: "Oldest",
+  status: "Status",
+  duration: "Longest duration",
+}
+const localDateTime = new Intl.DateTimeFormat(undefined, {
+  month: "short",
+  day: "numeric",
+  hour: "numeric",
+  minute: "2-digit",
+})
 
 function makeDataSource(session: MountedSession): SubagentDataSource {
   const data = session.server.data
@@ -73,6 +88,7 @@ export function SubagentList(props: SubagentListProps) {
       background: props.session.background,
       source: makeDataSource(props.session),
       includeCompleted: ctx.stores.prefs.value.includeCompleted,
+      sort: ctx.stores.prefs.value.sort,
     }),
   )
 
@@ -234,6 +250,21 @@ export function SubagentList(props: SubagentListProps) {
         </div>
         <div data-sap-actions="">
           <Show when={itemIds().length > 0}>
+            <select
+              data-sap-sort=""
+              aria-label="Sort subagents"
+              value={ctx.stores.prefs.value.sort}
+              onChange={(event) => {
+                const sort = SUBAGENT_SORTS[event.currentTarget.selectedIndex]
+                ctx.stores.prefs.update((draft) => {
+                  draft.sort = sort
+                })
+              }}
+            >
+              <For each={SUBAGENT_SORTS}>
+                {(sort) => <option value={sort}>{SORT_LABELS[sort]}</option>}
+              </For>
+            </select>
             <button
               type="button"
               data-sap-icon-btn=""
@@ -294,10 +325,15 @@ export function SubagentList(props: SubagentListProps) {
                           <span data-sap-dot="" data-state={entry().state} />
                           <span data-sap-main="">
                             <span data-sap-top-line="">
-                              <span data-sap-name="">{entry().title}</span>
+                              <ctx.ui.Tooltip value={<span data-sap-full-name="">{entry().title}</span>}>
+                                <span data-sap-name="">{entry().title}</span>
+                              </ctx.ui.Tooltip>
                               <Show when={entry().agent}>
                                 {(agent) => <span data-sap-agent="">{agent()}</span>}
                               </Show>
+                            </span>
+                            <span data-sap-date="">
+                              {localDateTime.format(subagentTimestamp(entry()))}
                             </span>
                             <Show when={!rowExpanded() && entry().preview.currentActivity}>
                               <span data-sap-subline="">{entry().preview.currentActivity}</span>
@@ -380,7 +416,7 @@ export function SubagentList(props: SubagentListProps) {
               data-sap-more-btn=""
               onClick={() => setShowAllFinished(true)}
             >
-              Show {hiddenCount()} older finished
+              Show {hiddenCount()} more finished
             </button>
           </Show>
           <Show when={showAllFinished() && items().length > DEFAULT_MAX_FINISHED}>
@@ -389,7 +425,7 @@ export function SubagentList(props: SubagentListProps) {
               data-sap-more-btn=""
               onClick={() => setShowAllFinished(false)}
             >
-              Show recent only
+              Show fewer
             </button>
           </Show>
         </Show>

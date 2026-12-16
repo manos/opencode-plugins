@@ -53,6 +53,7 @@
 
 [data-sap-header] {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -63,6 +64,7 @@
 
 [data-sap-heading] {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
   gap: 6px;
   min-width: 0;
@@ -77,14 +79,27 @@
 [data-sap-counts] {
   font-size: 11px;
   color: var(--sap-text-muted);
-  white-space: nowrap;
 }
 
 [data-sap-actions] {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
-  flex-shrink: 0;
+  margin-left: auto;
+}
+
+[data-sap-sort] {
+  field-sizing: content;
+  height: 22px;
+  padding: 0 4px;
+  border: 1px solid var(--sap-border);
+  border-radius: 5px;
+  background: var(--sap-surface);
+  color: var(--sap-text);
+  font-family: inherit;
+  font-size: 11px;
+  cursor: pointer;
 }
 
 [data-sap-icon-btn] {
@@ -245,11 +260,30 @@
   min-width: 0;
 }
 
+[data-sap-top-line] > :first-child {
+  min-width: 0;
+}
+
 [data-sap-name] {
+  display: block;
+  min-width: 0;
   font-weight: 550;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+[data-sap-full-name] {
+  display: block;
+  max-width: min(360px, 80vw);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+[data-sap-date] {
+  font-size: 11px;
+  color: var(--sap-text-muted);
+  font-variant-numeric: tabular-nums;
 }
 
 [data-sap-agent] {

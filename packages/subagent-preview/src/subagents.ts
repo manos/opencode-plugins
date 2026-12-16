@@ -28,7 +28,7 @@ export interface SubagentItem {
   readonly depth: number
   readonly createdAt: number
   readonly updatedAt: number
-  readonly startedAt: number
+  readonly startedAt?: number
   readonly finishedAt?: number
   readonly preview: SubagentPreview
 }
@@ -70,6 +70,7 @@ export function computeElapsedMs(
   item: Pick<SubagentItem, "state" | "startedAt" | "finishedAt">,
   now: number,
 ): number {
+  if (item.startedAt == null) return 0
   const end = item.state === "running" ? now : (item.finishedAt ?? now)
   return Math.max(0, end - item.startedAt)
 }
@@ -316,7 +317,7 @@ const STATE_RANK: Record<SubagentState, number> = {
   done: 3,
 }
 
-export function subagentTimestamp(item: SubagentItem): number {
+export function subagentTimestamp(item: SubagentItem): number | undefined {
   return item.finishedAt ?? item.startedAt
 }
 
@@ -368,7 +369,8 @@ export function collectSubagents(input: CollectSubagentsInput): SubagentItem[] {
 
     const createdAt = info?.time?.created ?? fallbackNow
     const updatedAt = info?.time?.updated ?? fallbackNow
-    const startedAt = isRunning ? (info?.time?.busy ?? createdAt) : createdAt
+    // Background tasks can appear before their session supplies a real start time.
+    const startedAt = isRunning ? (info?.time?.busy ?? info?.time?.created) : createdAt
     const finishedAt = isRunning ? undefined : (info?.time?.idle ?? updatedAt)
 
     const title = info?.title?.trim() || bg?.label?.trim() || info?.agent || bg?.agent || id.slice(0, 12)
@@ -398,7 +400,7 @@ export function collectSubagents(input: CollectSubagentsInput): SubagentItem[] {
       const elapsed = computeElapsedMs(b, fallbackNow) - computeElapsedMs(a, fallbackNow)
       if (elapsed !== 0) return elapsed
     }
-    const byTime = subagentTimestamp(b) - subagentTimestamp(a)
+    const byTime = (subagentTimestamp(b) ?? fallbackNow) - (subagentTimestamp(a) ?? fallbackNow)
     if (byTime !== 0) return sort === "oldest" ? -byTime : byTime
     if (b.createdAt !== a.createdAt) return b.createdAt - a.createdAt
     return a.id.localeCompare(b.id)

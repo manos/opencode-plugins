@@ -10,6 +10,7 @@ import {
   formatToolSummary,
   partitionVisibleSubagents,
   resolveInitialExpanded,
+  subagentTimestamp,
   type SubagentDataSource,
 } from "../src/subagents"
 
@@ -329,6 +330,17 @@ describe("collectSubagents", () => {
   test("an old failure updated later cannot displace the newest finish from limited history", () => {
     const { visible } = partitionVisibleSubagents(collectSubagents(history), { maxFinished: 1, showAll: false })
     expect(visible.map((row) => row.id)).toEqual(["active", "recent"])
+  })
+
+  test("changing sort before session data arrives cannot manufacture a new start time", () => {
+    const background: BackgroundTask[] = [{ type: "subagent", id: "pending", label: "Starting" }]
+    const pending = { ...history, source: makeSource({}), background }
+    expect(subagentTimestamp(collectSubagents(pending)[0])).toBeUndefined()
+    expect(subagentTimestamp(collectSubagents({ ...pending, now: 15_000, sort: "duration" })[0])).toBeUndefined()
+    const session = makeSession({ id: "pending", time: { created: 8_000, busy: 9_000, updated: 12_000 } })
+    const [loaded] = collectSubagents({ ...pending, source: makeSource({ sessions: [session] }) })
+    expect(subagentTimestamp(loaded)).toBe(9_000)
+    expect(computeElapsedMs(loaded, 15_000)).toBe(6_000)
   })
 
   test("keeps active runs first while sorting by finish, status or elapsed duration", () => {

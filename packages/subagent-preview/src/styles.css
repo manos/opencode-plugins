@@ -288,6 +288,11 @@
 
 [data-sap-agent] {
   flex-shrink: 0;
+  box-sizing: border-box;
+  max-width: 40%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   padding: 0 5px;
   border-radius: 4px;
   border: 1px solid var(--sap-border);

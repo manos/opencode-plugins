@@ -329,19 +329,19 @@ export function SubagentList(props: SubagentListProps) {
                                 <span data-sap-name="">{entry().title}</span>
                               </ctx.ui.Tooltip>
                               <Show when={entry().agent}>
-                                {(agent) => <span data-sap-agent="">{agent()}</span>}
+                                {(agent) => <span data-sap-agent="" title={agent()}>{agent()}</span>}
                               </Show>
                             </span>
-                            <span data-sap-date="">
-                              {localDateTime.format(subagentTimestamp(entry()))}
-                            </span>
+                            <Show when={subagentTimestamp(entry())}>
+                              {(time) => <span data-sap-date="">{localDateTime.format(time())}</span>}
+                            </Show>
                             <Show when={!rowExpanded() && entry().preview.currentActivity}>
                               <span data-sap-subline="">{entry().preview.currentActivity}</span>
                             </Show>
                           </span>
-                          <span data-sap-meta="">
-                            <span>{formatDuration(computeElapsedMs(entry(), now()))}</span>
-                          </span>
+                          <Show when={entry().startedAt != null}>
+                            <span data-sap-meta="">{formatDuration(computeElapsedMs(entry(), now()))}</span>
+                          </Show>
                         </button>
                         <button
                           type="button"

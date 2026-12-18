@@ -48,19 +48,15 @@
     },
     "packages/subagent-preview": {
       "name": "opencode-subagent-preview",
-      "version": "0.1.3",
+      "version": "0.2.0",
       "dependencies": {
-        "@opencode/plugin": "^2.4.3",
+        "@opencode/plugin": "^2.6.4",
       },
       "devDependencies": {
-        "@opencode/client": "^2.4.3",
+        "@opencode/client": "^2.6.4",
         "@types/bun": "latest",
         "@types/node": "^22.0.0",
-        "effect": "^4.1.0",
-        "solid-js": "^1.9.0",
         "typescript": "^5.8.0",
-        "vite": "^7.0.0",
-        "vite-plugin-solid": "^2.11.0",
       },
     },
     "packages/tab-pr-status": {
@@ -271,7 +267,7 @@
 
     "@opencode/ai": ["@opencode/ai@2.4.6", "", { "dependencies": { "@aws-sdk/credential-providers": "3.1057.0", "@opencode/schema": "2.4.6", "@smithy/eventstream-codec": "4.2.14", "@smithy/util-utf8": "4.2.2", "aws4fetch": "1.0.20", "effect": "4.1.0", "google-auth-library": "10.9.1" } }, "sha512-z8J7FTWaT/rgLMrByro0cHzOty5Vbtvc+Y9U6UbWi46f8eA4emEBl4p7Hd9Ou4Wl19YbqrBKNfUeXstXi9tvEA=="],
 
-    "@opencode/client": ["@opencode/client@2.4.6", "", { "dependencies": { "@opencode/protocol": "2.4.6", "@opencode/schema": "2.4.6" }, "peerDependencies": { "effect": "4.1.0", "solid-js": ">=1.9.0" }, "optionalPeers": ["effect", "solid-js"] }, "sha512-MNpNdiSHRPC21TZRH8OJZUA4GCBXD4gob2cQcqRIzIWB7dSefUT8Nhs/bKJxGqdnQhQNnkdpco/S61+1Wv074g=="],
+    "@opencode/client": ["@opencode/client@2.6.4", "", { "dependencies": { "@opencode/protocol": "2.6.4", "@opencode/schema": "2.6.4" }, "peerDependencies": { "effect": "4.1.0", "solid-js": ">=1.9.0" }, "optionalPeers": ["effect", "solid-js"] }, "sha512-egvDiccmpt426b8Z0+b+yS2a8TOIZbDhCu/sW7BjuvvP+VJQBMUlAABFLkcSZjBd2XHLcpnexJ7QhHIppTNmXw=="],
 
     "@opencode/plugin": ["@opencode/plugin@2.4.6", "", { "dependencies": { "@ai-sdk/provider": "3.0.19", "@opencode/ai": "2.4.6", "@opencode/client": "2.4.6", "@opencode/protocol": "2.4.6", "@opencode/schema": "2.4.6", "@opencode/util": "2.4.6", "effect": "4.1.0" }, "peerDependencies": { "@opencode/theme": "2.4.6", "@opentui/core": ">=0.8.0", "@opentui/solid": ">=0.8.0", "electron": "*", "solid-js": ">=1.9.0", "vite": ">=6", "vite-plugin-solid": ">=2.11" }, "optionalPeers": ["@opencode/theme", "@opentui/core", "@opentui/solid", "electron", "solid-js", "vite", "vite-plugin-solid"] }, "sha512-jOwSD0LluQPURyMmiBhWUbRFOoo0x9aX+eDncfObeCyPpPOaOXgxA7qFOe1nsoFlzd6Ug/laYmXVqRZ3x0V2vg=="],
 
@@ -769,6 +765,12 @@
 
     "@npmcli/promise-spawn/which": ["which@6.0.1", "", { "dependencies": { "isexe": "^4.0.0" }, "bin": { "node-which": "bin/which.js" } }, "sha512-oGLe46MIrCRqX7ytPUf66EAYvdeMIZYn3WaocqqKZAxrBpkqHfL/qvTyJ/bTk5+AqHCjXmrv3CEWgy368zhRUg=="],
 
+    "@opencode/client/@opencode/protocol": ["@opencode/protocol@2.6.4", "", { "dependencies": { "@opencode/schema": "2.6.4", "effect": "4.1.0" } }, "sha512-5GwiYD7cUbywN2RDA7d1MOy4MjkWod2vBRjJsKtIjZt52c42SgObhAacHp1N0Wla9oEwnuxxz2XU9H6JywhCuA=="],
+
+    "@opencode/client/@opencode/schema": ["@opencode/schema@2.6.4", "", { "dependencies": { "@standard-schema/spec": "1.1.0", "effect": "4.1.0" } }, "sha512-CErHpzGX+l9RPKaCktQJADAu+Y8mgqW1vDb4uMFubTYIH6jURuq1flMrugaI6DfeG89dkuAYtHljZFXfk3ffvA=="],
+
+    "@opencode/plugin/@opencode/client": ["@opencode/client@2.4.6", "", { "dependencies": { "@opencode/protocol": "2.4.6", "@opencode/schema": "2.4.6" }, "peerDependencies": { "effect": "4.1.0", "solid-js": ">=1.9.0" }, "optionalPeers": ["effect", "solid-js"] }, "sha512-MNpNdiSHRPC21TZRH8OJZUA4GCBXD4gob2cQcqRIzIWB7dSefUT8Nhs/bKJxGqdnQhQNnkdpco/S61+1Wv074g=="],
+
     "babel-plugin-jsx-dom-expressions/@babel/helper-module-imports": ["@babel/helper-module-imports@7.18.6", "", { "dependencies": { "@babel/types": "^7.18.6" } }, "sha512-0NFvs3VkuSYbFi1x2Vd6tKrywq+z/cLeYC/RJNFrIX/30Bf5aiGYbtvGXolEktzJH8o5E5KJ3tT+nkxuuZFVlA=="],
 
     "cacache/lru-cache": ["lru-cache@11.5.4", "", {}, "sha512-B8nJCTi8JuSaDBg0tBdnImV6j5O2CXaqKfdj24ZTCFbyivN8KZ2Z+RL3aHjwJAfLutD9cNnObG4SIgW4gMufiw=="],
@@ -793,6 +795,8 @@
 
     "opencode-prompt-suggest/@opencode/plugin": ["@opencode/plugin@2.6.4", "", { "dependencies": { "@ai-sdk/provider": "3.0.19", "@opencode/ai": "2.6.4", "@opencode/client": "2.6.4", "@opencode/protocol": "2.6.4", "@opencode/schema": "2.6.4", "@opencode/util": "2.6.4", "effect": "4.1.0" }, "peerDependencies": { "@opencode/theme": "2.6.4", "@opentui/core": ">=0.8.0", "@opentui/solid": ">=0.8.0", "solid-js": ">=1.9.0" }, "optionalPeers": ["@opencode/theme", "@opentui/core", "@opentui/solid", "solid-js"] }, "sha512-7j8Uu8Nl0X3GS1aV9MP46rcHnoQPXm3cjOGX4U1fylJTMJuuv80HgRXXuS3qvGpJBlIhSbkTeuEBBGIo1lZTJg=="],
 
+    "opencode-subagent-preview/@opencode/plugin": ["@opencode/plugin@2.6.4", "", { "dependencies": { "@ai-sdk/provider": "3.0.19", "@opencode/ai": "2.6.4", "@opencode/client": "2.6.4", "@opencode/protocol": "2.6.4", "@opencode/schema": "2.6.4", "@opencode/util": "2.6.4", "effect": "4.1.0" }, "peerDependencies": { "@opencode/theme": "2.6.4", "@opentui/core": ">=0.8.0", "@opentui/solid": ">=0.8.0", "solid-js": ">=1.9.0" }, "optionalPeers": ["@opencode/theme", "@opentui/core", "@opentui/solid", "solid-js"] }, "sha512-7j8Uu8Nl0X3GS1aV9MP46rcHnoQPXm3cjOGX4U1fylJTMJuuv80HgRXXuS3qvGpJBlIhSbkTeuEBBGIo1lZTJg=="],
+
     "path-scurry/lru-cache": ["lru-cache@11.5.4", "", {}, "sha512-B8nJCTi8JuSaDBg0tBdnImV6j5O2CXaqKfdj24ZTCFbyivN8KZ2Z+RL3aHjwJAfLutD9cNnObG4SIgW4gMufiw=="],
 
     "tar/yallist": ["yallist@5.0.0", "", {}, "sha512-YgvUTfwqyc7UXVMrB+SImsVYSmTS8X/tSrtdNZMImM+n7+QTriRXyXim0mBrTXNeqzVF0KWGgHPeiyViFFrNDw=="],
@@ -813,14 +817,22 @@
 
     "opencode-prompt-suggest/@opencode/plugin/@opencode/ai": ["@opencode/ai@2.6.4", "", { "dependencies": { "@aws-sdk/credential-providers": "3.1057.0", "@opencode/schema": "2.6.4", "@smithy/eventstream-codec": "4.2.14", "@smithy/util-utf8": "4.2.2", "@standard-schema/spec": "1.1.0", "aws4fetch": "1.0.20", "effect": "4.1.0", "google-auth-library": "10.9.1" } }, "sha512-AuE6+S7ocTWqPJyY9c+7H5MNh3TXRm632Fdv6n4IIyTFBcTVP9n/9NIYlMPi+DSPRTg0+e5zo42vnEtPIS3opg=="],
 
-    "opencode-prompt-suggest/@opencode/plugin/@opencode/client": ["@opencode/client@2.6.4", "", { "dependencies": { "@opencode/protocol": "2.6.4", "@opencode/schema": "2.6.4" }, "peerDependencies": { "effect": "4.1.0", "solid-js": ">=1.9.0" }, "optionalPeers": ["effect", "solid-js"] }, "sha512-egvDiccmpt426b8Z0+b+yS2a8TOIZbDhCu/sW7BjuvvP+VJQBMUlAABFLkcSZjBd2XHLcpnexJ7QhHIppTNmXw=="],
-
     "opencode-prompt-suggest/@opencode/plugin/@opencode/protocol": ["@opencode/protocol@2.6.4", "", { "dependencies": { "@opencode/schema": "2.6.4", "effect": "4.1.0" } }, "sha512-5GwiYD7cUbywN2RDA7d1MOy4MjkWod2vBRjJsKtIjZt52c42SgObhAacHp1N0Wla9oEwnuxxz2XU9H6JywhCuA=="],
 
     "opencode-prompt-suggest/@opencode/plugin/@opencode/schema": ["@opencode/schema@2.6.4", "", { "dependencies": { "@standard-schema/spec": "1.1.0", "effect": "4.1.0" } }, "sha512-CErHpzGX+l9RPKaCktQJADAu+Y8mgqW1vDb4uMFubTYIH6jURuq1flMrugaI6DfeG89dkuAYtHljZFXfk3ffvA=="],
 
     "opencode-prompt-suggest/@opencode/plugin/@opencode/util": ["@opencode/util@2.6.4", "", { "dependencies": { "@effect/platform-node": "4.1.0", "@effect/platform-node-shared": "4.1.0", "@npmcli/arborist": "9.4.0", "@npmcli/config": "10.8.1", "cross-spawn": "7.1.2", "effect": "4.1.0", "glob": "13.0.5", "mime-types": "3.0.2", "minimatch": "10.2.5", "npm-package-arg": "13.0.2", "open": "11.0.4", "pacote": "21.5.1" } }, "sha512-wCkWXWHOPCE8vf1LuVUz4Tt8s1bmUio9R0F37oCimCCr0ll9ATgGXy9nau/nNYO7Womtp/QxiUGKVQX2ZGiANA=="],
 
+    "opencode-subagent-preview/@opencode/plugin/@opencode/ai": ["@opencode/ai@2.6.4", "", { "dependencies": { "@aws-sdk/credential-providers": "3.1057.0", "@opencode/schema": "2.6.4", "@smithy/eventstream-codec": "4.2.14", "@smithy/util-utf8": "4.2.2", "@standard-schema/spec": "1.1.0", "aws4fetch": "1.0.20", "effect": "4.1.0", "google-auth-library": "10.9.1" } }, "sha512-AuE6+S7ocTWqPJyY9c+7H5MNh3TXRm632Fdv6n4IIyTFBcTVP9n/9NIYlMPi+DSPRTg0+e5zo42vnEtPIS3opg=="],
+
+    "opencode-subagent-preview/@opencode/plugin/@opencode/protocol": ["@opencode/protocol@2.6.4", "", { "dependencies": { "@opencode/schema": "2.6.4", "effect": "4.1.0" } }, "sha512-5GwiYD7cUbywN2RDA7d1MOy4MjkWod2vBRjJsKtIjZt52c42SgObhAacHp1N0Wla9oEwnuxxz2XU9H6JywhCuA=="],
+
+    "opencode-subagent-preview/@opencode/plugin/@opencode/schema": ["@opencode/schema@2.6.4", "", { "dependencies": { "@standard-schema/spec": "1.1.0", "effect": "4.1.0" } }, "sha512-CErHpzGX+l9RPKaCktQJADAu+Y8mgqW1vDb4uMFubTYIH6jURuq1flMrugaI6DfeG89dkuAYtHljZFXfk3ffvA=="],
+
+    "opencode-subagent-preview/@opencode/plugin/@opencode/util": ["@opencode/util@2.6.4", "", { "dependencies": { "@effect/platform-node": "4.1.0", "@effect/platform-node-shared": "4.1.0", "@npmcli/arborist": "9.4.0", "@npmcli/config": "10.8.1", "cross-spawn": "7.1.2", "effect": "4.1.0", "glob": "13.0.5", "mime-types": "3.0.2", "minimatch": "10.2.5", "npm-package-arg": "13.0.2", "open": "11.0.4", "pacote": "21.5.1" } }, "sha512-wCkWXWHOPCE8vf1LuVUz4Tt8s1bmUio9R0F37oCimCCr0ll9ATgGXy9nau/nNYO7Womtp/QxiUGKVQX2ZGiANA=="],
+
     "opencode-prompt-suggest/@opencode/plugin/@opencode/util/cross-spawn": ["cross-spawn@7.1.2", "", { "dependencies": { "path-key": "^3.1.0", "shebang-command": "^2.0.0", "which": "^2.0.1" } }, "sha512-8BPK2r+sKWC8sDinRwLwrFMq2lXTBBwzYYEB9LiCznfMurOi4FOvQflq3XOLGG+HPdMSVpe+k/s96+AtDEOgPg=="],
+
+    "opencode-subagent-preview/@opencode/plugin/@opencode/util/cross-spawn": ["cross-spawn@7.1.2", "", { "dependencies": { "path-key": "^3.1.0", "shebang-command": "^2.0.0", "which": "^2.0.1" } }, "sha512-8BPK2r+sKWC8sDinRwLwrFMq2lXTBBwzYYEB9LiCznfMurOi4FOvQflq3XOLGG+HPdMSVpe+k/s96+AtDEOgPg=="],
   }
 }

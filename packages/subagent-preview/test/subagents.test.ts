@@ -1,6 +1,5 @@
 import { describe, expect, test } from "bun:test"
 import type { SessionInfo, SessionMessageInfo } from "@opencode/client"
-import type { BackgroundTask } from "@opencode/plugin/gui"
 import {
   buildPillSummary,
   collectSubagents,
@@ -8,9 +7,11 @@ import {
   extractSubagentPreview,
   formatDuration,
   formatToolSummary,
+  isSubagentSort,
   partitionVisibleSubagents,
   resolveInitialExpanded,
   subagentTimestamp,
+  type BackgroundTask,
   type SubagentDataSource,
 } from "../src/subagents"
 
@@ -578,6 +579,63 @@ describe("buildPillSummary", () => {
       doneCount: 0,
       totalCount: 2,
       tone: "warning",
+    })
+  })
+})
+
+describe("isSubagentSort", () => {
+  test("validates supported sort keys", () => {
+    expect(isSubagentSort("newest")).toBe(true)
+    expect(isSubagentSort("oldest")).toBe(true)
+    expect(isSubagentSort("status")).toBe(true)
+    expect(isSubagentSort("duration")).toBe(true)
+    expect(isSubagentSort("alpha")).toBe(false)
+    expect(isSubagentSort(undefined)).toBe(false)
+  })
+})
+
+describe("model metadata extraction", () => {
+  test("extracts model from session info or falls back to latest assistant message", () => {
+    const withSessionModel = makeSession({
+      id: "ses_m1",
+      parentID: "root",
+      model: { id: "claude-sonnet-4", providerID: "anthropic" },
+    })
+    const withMessageModel = makeSession({
+      id: "ses_m2",
+      parentID: "root",
+    })
+    const source = makeSource({
+      sessions: [withSessionModel, withMessageModel],
+      messages: {
+        ses_m2: [
+          {
+            id: "msg_1",
+            type: "assistant",
+            agent: "explore",
+            model: { providerID: "google", id: "gemini-4-neon" } as never,
+            time: { created: 1_000, completed: 2_000 },
+            content: [{ type: "text", text: "Done" }],
+          },
+        ],
+      },
+    })
+
+    const result = collectSubagents({
+      rootSessionId: "root",
+      background: [],
+      source,
+      includeCompleted: true,
+      now: 5_000,
+    })
+
+    expect(result.find((i) => i.id === "ses_m1")).toMatchObject({
+      model: "claude-sonnet-4",
+      providerId: "anthropic",
+    })
+    expect(result.find((i) => i.id === "ses_m2")).toMatchObject({
+      model: "gemini-4-neon",
+      providerId: "google",
     })
   })
 })

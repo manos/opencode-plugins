@@ -1,0 +1,42 @@
+#:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
+id = "subagent-preview"
+name = "Subagent Preview"
+version = "0.2.0"
+contract = "1.22"
+entry = "init.ts"
+description = "Collapsible live preview of parallel subagents above the composer and in a dockable side panel"
+authors = ["Charlie Schluting"]
+homepage = "https://github.com/manos/opencode-plugins/tree/main/packages/subagent-preview#readme"
+license = "MIT"
+
+[[stores]]
+name = "prefs"
+scope = "global"
+
+[[settings_search]]
+id = "subagent-preview-enabled"
+page = "general"
+title = "Show subagent preview pill"
+description = "Display a composer pill with collapsible live previews when subagents run in a session"
+keywords = "subagent task background preview pill composer"
+
+[[settings_search]]
+id = "subagent-preview-completed"
+page = "general"
+title = "Keep finished subagents in list"
+description = "Show completed and failed subagents alongside active ones so you can inspect their results"
+keywords = "subagent completed finished history"
+
+[[settings_search]]
+id = "subagent-preview-single"
+page = "general"
+title = "Show for a single subagent"
+description = "Show the preview pill even when only one subagent exists in the session (off by default; shows when 2 or more exist)"
+keywords = "subagent single one threshold"
+
+[[settings_search]]
+id = "subagent-preview-sort"
+page = "general"
+title = "Default subagent sort order"
+description = "Choose how subagents are ordered in the preview popover and side panel (running subagents always stay first)"
+keywords = "subagent sort order newest oldest status duration"

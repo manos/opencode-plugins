@@ -13,6 +13,12 @@ import {
 } from "./models"
 import { buildSuggestionPrompt, collectRecentTurns, parseSuggestion } from "./prompt"
 import { withGenerateRetry } from "./retry"
+import {
+  canShowGhostForSession,
+  canTriggerSuggestion,
+  selectDescMessages,
+  shouldTriggerPendingAutoSuggest,
+} from "./trigger"
 import css from "./styles.css?inline"
 
 const Prefs = Schema.Struct({
@@ -69,18 +75,21 @@ export default Plugin.define({
     let debounceTimer: number | null = null
     let isComposing = false
 
-    const canShowGhost = (): boolean => {
-      if (!untrack(() => ctx.stores.prefs.value.enabled)) return false
-      if (isComposing) return false
-      const session = untrack(() => ctx.sessions.current())
-      const composer = untrack(() => ctx.screen.current()?.composer)
-      if (!session || session.pending || !composer) return false
-      if (!composer.quotable()) return false
-      if (composer.text().trim().length > 0) return false
-      const status = session.server.data.session.status(session.id)
-      if (status === "running") return false
-      return true
-    }
+    const canShowGhost = (): boolean =>
+      untrack(() => {
+        const enabled = ctx.stores.prefs.value.enabled
+        const session = ctx.sessions.current()
+        const composer = ctx.screen.current()?.composer
+        return canShowGhostForSession({
+          enabled,
+          isComposing,
+          hasSession: Boolean(session),
+          pending: Boolean(session?.pending),
+          hasComposer: Boolean(composer),
+          quotable: Boolean(composer?.quotable()),
+          draft: composer?.text() ?? "",
+        })
+      })
 
     const ghost = new GhostOverlayController({ canRender: canShowGhost })
     ghost.start()
@@ -133,15 +142,28 @@ export default Plugin.define({
 
     async function generateForCurrentSession(manual: boolean): Promise<void> {
       const prefs = untrack(() => ({ ...ctx.stores.prefs.value }))
-      if (!prefs.enabled) return
-      if (!manual && !prefs.autoSuggest) return
-
       const session = untrack(() => ctx.sessions.current())
       const composer = untrack(() => ctx.screen.current()?.composer)
-      if (!session || session.pending || !composer) return
-      if (!composer.quotable() || composer.text().trim().length > 0) return
-      if (!session.server.connected) return
-      if (session.server.data.session.status(session.id) === "running") return
+      const status = session ? untrack(() => session.server.data.session.status(session.id)) : "idle"
+      if (
+        !canTriggerSuggestion({
+          enabled: prefs.enabled,
+          autoSuggest: prefs.autoSuggest,
+          manual,
+          hasSession: Boolean(session),
+          pending: Boolean(session?.pending),
+          hasComposer: Boolean(composer),
+          quotable: Boolean(composer?.quotable()),
+          draft: composer?.text() ?? "",
+          connected: Boolean(session?.server.connected),
+          status,
+        })
+      ) {
+        return
+      }
+      if (!session || !composer) return
+
+      const isRunning = status === "running"
 
       cancelPending()
       const controller = new AbortController()
@@ -156,13 +178,20 @@ export default Plugin.define({
       }
 
       try {
-        const msgResponse = await server.client.message.list(
-          { sessionID: sessionId, limit: 30, order: "desc" },
-          { signal: controller.signal },
-        )
+        const liveMessages = isRunning
+          ? selectDescMessages(untrack(() => server.data.session.message.list(sessionId)), 30)
+          : null
+        const messages =
+          liveMessages ??
+          (
+            await server.client.message.list(
+              { sessionID: sessionId, limit: 30, order: "desc" },
+              { signal: controller.signal },
+            )
+          ).data ??
+          []
         if (controller.signal.aborted) return
 
-        const messages = msgResponse.data ?? []
         const latestId = (messages[0] as { id?: string } | undefined)?.id ?? ""
         const existing = suggestions.get(sessionKey)
         if (!manual && existing && existing.anchorMessageId === latestId) {
@@ -170,8 +199,10 @@ export default Plugin.define({
           return
         }
 
-        const turns = collectRecentTurns(messages, 3)
-        const prompt = buildSuggestionPrompt(turns)
+        const turns = untrack(() =>
+          collectRecentTurns(messages, 3, { includeInProgressTools: isRunning }),
+        )
+        const prompt = buildSuggestionPrompt(turns, { inProgress: isRunning })
         if (!prompt) {
           if (manual) {
             ctx.toast.show({
@@ -470,6 +501,15 @@ export default Plugin.define({
         const server = ctx.servers.get(id)
         if (!server) continue
         const unsubs = [
+          server.data.on("session.inbox.enqueued", (event) => {
+            if (event.data.item.type !== "user") return
+            const key = `${id}\n${event.data.sessionID}`
+            suggestions.delete(key)
+            if (untrack(() => ctx.sessions.current()?.key) === key) {
+              cancelPending()
+              ghost.clear()
+            }
+          }),
           server.data.on("session.execution.started", (event) => {
             const key = `${id}\n${event.data.sessionID}`
             suggestions.delete(key)
@@ -484,6 +524,7 @@ export default Plugin.define({
             suggestions.delete(key)
             if (untrack(() => ctx.sessions.current()?.key) === key) {
               pendingAutoSuggest.delete(key)
+              ghost.clear()
               scheduleAutoSuggest()
             } else {
               pendingAutoSuggest.add(key)
@@ -502,15 +543,14 @@ export default Plugin.define({
       const draft = composer?.text() ?? ""
       const status = session ? session.server.data.session.status(session.id) : undefined
       void session?.visit
-      void status
 
-      if (!enabled || !session || draft.trim().length > 0 || status === "running") {
+      if (!enabled || !session || draft.trim().length > 0) {
         cancelPending()
         ghost.setState({ text: null, loading: false })
         return
       }
 
-      if (pendingAutoSuggest.has(session.key)) {
+      if (shouldTriggerPendingAutoSuggest(status, pendingAutoSuggest.has(session.key))) {
         pendingAutoSuggest.delete(session.key)
         scheduleAutoSuggest()
         return

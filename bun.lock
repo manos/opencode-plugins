@@ -37,7 +37,7 @@
     },
     "packages/prompt-suggest": {
       "name": "opencode-prompt-suggest",
-      "version": "0.1.2",
+      "version": "0.1.3",
       "dependencies": {
         "@opencode/plugin": "^2.4.3",
       },

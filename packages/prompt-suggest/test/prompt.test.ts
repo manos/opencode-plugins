@@ -81,7 +81,105 @@ describe("collectRecentTurns", () => {
     ])
     expect(prompt).toContain("User: run tests")
     expect(prompt).toContain("Assistant: Tests passed. Want me to commit?")
+    expect(prompt).not.toContain("still mid-turn")
     expect(buildSuggestionPrompt([])).toBeNull()
+  })
+
+  test("extracts partial streaming text and active tools during an in-progress turn", () => {
+    const descMessages = [
+      {
+        id: "m4",
+        type: "assistant",
+        content: [
+          { type: "text", text: "I updated the auth handler. Running the test suite now." },
+          { type: "tool", name: "shell", state: { status: "running", input: { command: "bun test" } } },
+        ],
+      },
+      {
+        id: "m3",
+        type: "user",
+        text: "fix the auth bug",
+      },
+      {
+        id: "m2",
+        type: "assistant",
+        content: [
+          { type: "tool", name: "read", state: { status: "completed", content: [] } },
+          { type: "text", text: "Found the issue in auth.ts." },
+        ],
+      },
+      {
+        id: "m1",
+        type: "user",
+        text: "check auth.ts",
+      },
+    ]
+
+    const turns = collectRecentTurns(descMessages, 3, { includeInProgressTools: true })
+    expect(turns).toEqual([
+      { role: "user", text: "check auth.ts" },
+      { role: "assistant", text: "Found the issue in auth.ts." },
+      { role: "user", text: "fix the auth bug" },
+      { role: "assistant", text: "I updated the auth handler. Running the test suite now.\n\n[Running: shell]" },
+    ])
+  })
+
+  test("summarizes in-progress tools when the current assistant turn has no text yet", () => {
+    const descMessages = [
+      {
+        id: "m3",
+        type: "assistant",
+        content: [
+          { type: "tool", name: "edit", state: { status: "completed", content: [] } },
+          { type: "tool", name: "shell", state: { status: "streaming", input: "" } },
+        ],
+      },
+      {
+        id: "m2",
+        type: "user",
+        text: "deploy to staging",
+      },
+    ]
+
+    expect(collectRecentTurns(descMessages, 3, { includeInProgressTools: true })).toEqual([
+      { role: "user", text: "deploy to staging" },
+      { role: "assistant", text: "[Running: shell]" },
+    ])
+  })
+
+  test("falls back to completed tools in the current turn when no text or active tool exists yet", () => {
+    const descMessages = [
+      {
+        id: "m3",
+        type: "assistant",
+        content: [
+          { type: "tool", name: "read", state: { status: "completed", content: [] } },
+          { type: "tool", name: "edit", state: { status: "completed", content: [] } },
+        ],
+      },
+      {
+        id: "m2",
+        type: "user",
+        text: "fix the typo",
+      },
+    ]
+
+    expect(collectRecentTurns(descMessages, 3, { includeInProgressTools: true })).toEqual([
+      { role: "user", text: "fix the typo" },
+      { role: "assistant", text: "[Tools used: read, edit]" },
+    ])
+  })
+
+  test("adds mid-turn guidance when building a prompt for an in-progress turn", () => {
+    const prompt = buildSuggestionPrompt(
+      [
+        { role: "user", text: "fix the auth bug" },
+        { role: "assistant", text: "Patching auth.ts now.\n\n[Running: edit]" },
+      ],
+      { inProgress: true },
+    )
+    expect(prompt).toContain("still mid-turn")
+    expect(prompt).toContain("Assistant: Patching auth.ts now.")
   })
 })
 

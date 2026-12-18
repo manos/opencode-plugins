@@ -17,6 +17,14 @@ function truncateMiddle(text: string, maxChars: number): string {
   return `${text.slice(0, half).trimEnd()} [...] ${text.slice(-half).trimStart()}`
 }
 
+export interface CollectTurnsOptions {
+  readonly includeInProgressTools?: boolean
+}
+
+export interface BuildPromptOptions {
+  readonly inProgress?: boolean
+}
+
 function extractAssistantText(msg: Record<string, unknown>): string {
   if (!Array.isArray(msg.content)) return ""
   const parts: string[] = []
@@ -29,16 +37,72 @@ function extractAssistantText(msg: Record<string, unknown>): string {
   return parts.join("\n\n").trim()
 }
 
+function extractAssistantTools(msg: Record<string, unknown>): {
+  readonly active: string[]
+  readonly completed: string[]
+} {
+  if (!Array.isArray(msg.content)) return { active: [], completed: [] }
+  const active: string[] = []
+  const completed: string[] = []
+  const seenActive = new Set<string>()
+  const seenCompleted = new Set<string>()
+
+  for (const item of msg.content) {
+    const part = getRecord(item)
+    if (part?.type !== "tool" || typeof part.name !== "string" || !part.name.trim()) continue
+    const name = part.name.trim()
+    const state = getRecord(part.state)
+    const status = typeof state?.status === "string" ? state.status : ""
+    if (status === "running" || status === "streaming") {
+      if (!seenActive.has(name)) {
+        seenActive.add(name)
+        active.push(name)
+      }
+    } else if (!seenCompleted.has(name)) {
+      seenCompleted.add(name)
+      completed.push(name)
+    }
+  }
+
+  return { active, completed }
+}
+
 /**
  * Collects recent user & assistant text turns from OpenCode's `message.list(order: "desc")`
  * output (newest first), returning them in chronological order up to `maxPairs` user/assistant
  * exchanges and stopping at any completed compaction boundary.
  */
-export function collectRecentTurns(descMessages: unknown, maxPairs = 3): ConversationTurn[] {
+export function collectRecentTurns(
+  descMessages: unknown,
+  maxPairs = 3,
+  options?: CollectTurnsOptions,
+): ConversationTurn[] {
   if (!Array.isArray(descMessages)) return []
 
   const collected: ConversationTurn[] = []
   const maxItems = maxPairs * 2
+  let inCurrentTurn = Boolean(options?.includeInProgressTools)
+  let hasCurrentTurnAssistant = false
+  const completedToolBatches: string[][] = []
+
+  const flushCompletedToolsFallback = (): void => {
+    if (!inCurrentTurn || hasCurrentTurnAssistant || completedToolBatches.length === 0) return
+    if (collected.length >= maxItems) return
+    const unique: string[] = []
+    const seen = new Set<string>()
+    for (const batch of completedToolBatches) {
+      for (const name of batch) {
+        if (!seen.has(name)) {
+          seen.add(name)
+          unique.push(name)
+        }
+      }
+    }
+    if (unique.length > 0) {
+      collected.push({ role: "assistant", text: `[Tools used: ${unique.join(", ")}]` })
+      hasCurrentTurnAssistant = true
+    }
+  }
 
   for (const raw of descMessages) {
     if (collected.length >= maxItems) break
@@ -46,26 +110,42 @@ export function collectRecentTurns(descMessages: unknown, maxPairs = 3): Convers
     if (!msg) continue
 
     if (msg.type === "compaction" && msg.status !== "failed") {
+      flushCompletedToolsFallback()
+      inCurrentTurn = false
       break
     }
 
     if (msg.type === "user" && typeof msg.text === "string" && msg.text.trim()) {
+      flushCompletedToolsFallback()
+      inCurrentTurn = false
+      if (collected.length >= maxItems) break
       collected.push({ role: "user", text: msg.text.trim() })
       continue
     }
 
     if (msg.type === "assistant") {
       const text = extractAssistantText(msg)
-      if (text) {
+      if (inCurrentTurn) {
+        const { active, completed } = extractAssistantTools(msg)
+        const activeLabel = active.length > 0 ? `[Running: ${active.join(", ")}]` : ""
+        const combined = text && activeLabel ? `${text}\n\n${activeLabel}` : text || activeLabel
+        if (combined) {
+          collected.push({ role: "assistant", text: combined })
+          hasCurrentTurnAssistant = true
+        } else if (completed.length > 0) {
+          completedToolBatches.unshift(completed)
+        }
+      } else if (text) {
         collected.push({ role: "assistant", text })
       }
     }
   }
 
+  flushCompletedToolsFallback()
   return collected.reverse()
 }
 
-const SYSTEM_DIRECTIVE = [
+const SYSTEM_DIRECTIVE_LINES = [
   "You predict the user's next message in a coding assistant chat.",
   "Write one concise, natural next user prompt (usually 3 to 18 words, single line) that advances the user's current task.",
   "Match the user's casual style and language.",
@@ -73,11 +153,15 @@ const SYSTEM_DIRECTIVE = [
   "If there is a clear unfinished step (like running tests, opening a PR, verifying live), suggest that next step.",
   "Output ONLY the raw prompt text: no quotes, no markdown fences, no bullet points, no explanation.",
   "Output NONE only if the conversation is completely wrapped up with zero reasonable next step.",
-  "",
-  "Recent conversation:",
-].join("\n")
+] as const
 
-export function buildSuggestionPrompt(turns: readonly ConversationTurn[]): string | null {
+const IN_PROGRESS_DIRECTIVE =
+  "The assistant is still mid-turn. Predict a concise follow-up or steering prompt the user might send or queue next based on what is on screen so far."
+
+export function buildSuggestionPrompt(
+  turns: readonly ConversationTurn[],
+  options?: BuildPromptOptions,
+): string | null {
   if (turns.length === 0) return null
 
   const formatted: string[] = []
@@ -95,7 +179,10 @@ export function buildSuggestionPrompt(turns: readonly ConversationTurn[]): strin
   }
 
   if (formatted.length === 0) return null
-  return `${SYSTEM_DIRECTIVE}\n${formatted.join("\n\n")}\n\nNext user prompt:`
+  const headerLines = options?.inProgress
+    ? [...SYSTEM_DIRECTIVE_LINES, IN_PROGRESS_DIRECTIVE, "", "Recent conversation:"]
+    : [...SYSTEM_DIRECTIVE_LINES, "", "Recent conversation:"]
+  return `${headerLines.join("\n")}\n${formatted.join("\n\n")}\n\nNext user prompt:`
 }
 
 export function parseSuggestion(raw: string): string | null {

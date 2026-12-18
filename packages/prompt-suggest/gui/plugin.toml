@@ -1,0 +1,41 @@
+#:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
+id = "prompt-suggest"
+name = "Prompt Suggest"
+version = "0.2.0"
+contract = "1.22"
+entry = "init.ts"
+description = "Codex-style next-prompt ghost-text suggestions in the composer (Tab to accept)"
+authors = ["Charlie Schluting"]
+homepage = "https://github.com/manos/opencode-plugins/tree/main/packages/prompt-suggest#readme"
+license = "MIT"
+capabilities = ["server-write"]
+
+[[stores]]
+name = "enabled"
+
+[[stores]]
+name = "auto-suggest"
+
+[[stores]]
+name = "model"
+
+[[settings_search]]
+id = "prompt-suggest-enabled"
+page = "general"
+title = "Enable prompt suggestions"
+description = "Show a Codex-style dimmed next-prompt suggestion in the empty composer; press Tab to accept"
+keywords = "autocomplete ghost text prompt suggest codex tab"
+
+[[settings_search]]
+id = "prompt-suggest-auto"
+page = "general"
+title = "Suggest automatically after replies"
+description = "Generate a next-prompt suggestion when the assistant finishes a turn (turn off for shortcut-only)"
+keywords = "auto suggest prompt reply"
+
+[[settings_search]]
+id = "prompt-suggest-model"
+page = "general"
+title = "Suggestion model"
+description = "Exact model used for suggestions (saves immediately). Auto picks a fast small model from your enabled providers"
+keywords = "model prediction suggest gemini haiku fast"

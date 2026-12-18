@@ -1,0 +1,19 @@
+{
+  "settings.section": "Prompt suggest",
+  "settings.enabled.title": "Enable prompt suggestions",
+  "settings.enabled.description": "Show a Codex-style dimmed next-prompt suggestion in the empty composer; press Tab to accept",
+  "settings.auto.title": "Suggest automatically after replies",
+  "settings.auto.description": "Generate a next-prompt suggestion when the assistant finishes a turn (turn off for shortcut-only)",
+  "settings.model.title": "Suggestion model",
+  "settings.model.description": "Exact model used for suggestions (saves immediately). Auto picks a fast small model from your enabled providers",
+  "settings.model.auto": "Auto (fastest small model)",
+  "command.suggest": "Suggest next prompt",
+  "command.accept": "Accept prompt suggestion",
+  "command.dismiss": "Dismiss prompt suggestion",
+  "ghost.loading": "Suggesting next prompt...",
+  "toast.noContext.title": "No conversation context yet",
+  "toast.noContext.description": "Send a message first to generate a next-prompt suggestion.",
+  "toast.noModel.title": "No suggestion model available",
+  "toast.noModel.description": "Choose a model in Settings > General > Prompt suggest.",
+  "toast.failed.title": "Prompt suggestion failed"
+}

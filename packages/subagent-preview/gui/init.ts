@@ -1,0 +1,1316 @@
+import plugin from "@opencode/plugin"
+import ui from "@opencode/ui"
+import {
+  buildPillSummary,
+  collectSubagents,
+  isSubagentSort,
+  partitionVisibleSubagents,
+  resolveInitialExpanded,
+  type SubagentDataSource,
+  type SubagentItem,
+  type SubagentMessageInfo,
+  type SubagentSessionInfo,
+  type SubagentSort,
+} from "./subagents"
+import {
+  buildSortOptions,
+  DEFAULT_MAX_FINISHED,
+  renderSubagentList,
+} from "./subagent-list"
+
+interface SubagentPrefs {
+  enabled: boolean
+  includeCompleted: boolean
+  showWhenSingle: boolean
+  sort: SubagentSort
+}
+
+interface ServerCache {
+  sessions: Map<string, SubagentSessionInfo>
+  active: Set<string>
+  activeLoaded: boolean
+  activeInflight: boolean
+  activeRevision: number
+  messages: Map<string, SubagentMessageInfo[]>
+  syncedChildren: Set<string>
+  inflightChildren: Set<string>
+  syncedMessages: Set<string>
+  inflightMessages: Set<string>
+  pendingMessageRefresh: Set<string>
+  lastMessageFetchAt: Map<string, number>
+  lastMessagesVersion: Map<string, number>
+  messageTimers: Map<string, number>
+  childrenTimers: Map<string, number>
+  knownSubagentIds: Set<string>
+}
+
+interface SessionUiState {
+  expanded: Record<string, boolean>
+  seeded: boolean
+  showAllFinished: boolean
+}
+
+const PANEL_TAB_ID = "subagents"
+const MAX_SYNC_DEPTH = 3
+const MESSAGE_FETCH_LIMIT = 40
+const CHILD_FETCH_LIMIT = 100
+const MESSAGE_POLL_FALLBACK_MS = 3_000
+const POPOVER_ACTIVE_WINDOW_MS = 2_500
+
+const DEFAULT_PREFS: SubagentPrefs = {
+  enabled: true,
+  includeCompleted: true,
+  showWhenSingle: false,
+  sort: "newest",
+}
+
+const IMMEDIATE_ACTIVITY_EVENTS = new Set<string>([
+  "session.tool.called",
+  "session.tool.success",
+  "session.tool.failed",
+  "session.step.ended",
+  "session.step.failed",
+  "session.text.ended",
+  "session.reasoning.ended",
+  "session.message.content.updated",
+])
+
+const THROTTLED_ACTIVITY_EVENTS = new Set<string>([
+  "session.step.started",
+  "session.text.started",
+  "session.text.delta",
+  "session.reasoning.started",
+  "session.reasoning.delta",
+  "session.tool.input.started",
+  "session.tool.input.delta",
+  "session.tool.input.ended",
+  "session.tool.progress",
+])
+
+function createServerCache(): ServerCache {
+  return {
+    sessions: new Map(),
+    active: new Set(),
+    activeLoaded: false,
+    activeInflight: false,
+    activeRevision: 0,
+    messages: new Map(),
+    syncedChildren: new Set(),
+    inflightChildren: new Set(),
+    syncedMessages: new Set(),
+    inflightMessages: new Set(),
+    pendingMessageRefresh: new Set(),
+    lastMessageFetchAt: new Map(),
+    lastMessagesVersion: new Map(),
+    messageTimers: new Map(),
+    childrenTimers: new Map(),
+    knownSubagentIds: new Set(),
+  }
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return value as Record<string, unknown>
+  }
+  return undefined
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined
+}
+
+function asNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined
+}
+
+function parseSessionInfo(raw: unknown): SubagentSessionInfo | undefined {
+  const obj = asRecord(raw)
+  if (!obj) return undefined
+  const id = asString(obj.id)
+  if (!id) return undefined
+
+  const timeObj = asRecord(obj.time)
+  const created = asNumber(timeObj?.created) ?? Date.now()
+  const updated = asNumber(timeObj?.updated) ?? created
+  const busy = asNumber(timeObj?.busy)
+  const idle = asNumber(timeObj?.idle)
+  const archived = asNumber(timeObj?.archived)
+
+  const modelObj = asRecord(obj.model)
+  const model = modelObj
+    ? {
+        id: asString(modelObj.id),
+        modelID: asString(modelObj.modelID),
+        providerID: asString(modelObj.providerID),
+        variant: asString(modelObj.variant),
+      }
+    : undefined
+
+  const outcomeRaw = obj.outcome
+  const outcome =
+    outcomeRaw === "succeeded" || outcomeRaw === "failed" || outcomeRaw === "interrupted"
+      ? outcomeRaw
+      : undefined
+
+  return {
+    id,
+    parentID: asString(obj.parentID),
+    title: asString(obj.title),
+    agent: asString(obj.agent),
+    model,
+    outcome,
+    time: { created, updated, busy, idle, archived },
+  }
+}
+
+function sessionFromHost(s: Session, cached: SubagentSessionInfo | undefined, now: number): SubagentSessionInfo {
+  const created = cached?.time?.created ?? s.created ?? now
+  const updated = Math.max(cached?.time?.updated ?? 0, s.updated ?? 0) || created
+  const busy = cached?.time?.busy ?? (s.busy ? (s.created ?? undefined) : undefined)
+  const idle = cached?.time?.idle ?? (!s.busy ? (s.updated ?? undefined) : undefined)
+  const archived = cached?.time?.archived
+
+  const outcome =
+    cached?.outcome ??
+    (s.status === "error" || s.lastErrorStatus != null ? "failed" : undefined)
+
+  const model =
+    cached?.model ??
+    (s.modelId
+      ? { id: s.modelId, providerID: s.providerId, variant: s.variant }
+      : undefined)
+
+  return {
+    id: s.id,
+    parentID: cached?.parentID ?? s.parentId,
+    title: s.title?.trim() ? s.title : cached?.title,
+    agent: s.agent || cached?.agent,
+    model,
+    outcome,
+    time: { created, updated, busy, idle, archived },
+  }
+}
+
+export default plugin.defineWindow((ctx) => {
+  const Sessions = ctx.GetService("Sessions")
+  const Server = ctx.GetService("Server")
+  const Servers = ctx.GetService("Servers")
+  const Store = ctx.GetService("Store")
+  const Tabs = ctx.GetService("Tabs")
+  const Layout = ctx.GetService("Layout")
+  const Popover = ctx.GetService("Popover")
+  const I18n = ctx.GetService("I18n")
+  const Models = ctx.GetService("Models")
+
+  const prefsStore = Store.Value<SubagentPrefs>("prefs", DEFAULT_PREFS)
+  const dataChanged = ctx.CreateSignal()
+  const uiChanged = ctx.CreateSignal()
+
+  const caches = new Map<string, ServerCache>()
+  const uiStates = new Map<string, SessionUiState>()
+
+  let disposed = false
+  let lastPopoverSession: { serverId: string; sessionId: string; renderedAt: number } | undefined
+  let tickTimer: number | null = null
+  let tickCount = 0
+
+  function getPrefs(): SubagentPrefs {
+    const raw = prefsStore.Get() as Partial<SubagentPrefs> | null | undefined
+    return {
+      enabled: typeof raw?.enabled === "boolean" ? raw.enabled : DEFAULT_PREFS.enabled,
+      includeCompleted:
+        typeof raw?.includeCompleted === "boolean"
+          ? raw.includeCompleted
+          : DEFAULT_PREFS.includeCompleted,
+      showWhenSingle:
+        typeof raw?.showWhenSingle === "boolean"
+          ? raw.showWhenSingle
+          : DEFAULT_PREFS.showWhenSingle,
+      sort: isSubagentSort(raw?.sort) ? raw.sort : DEFAULT_PREFS.sort,
+    }
+  }
+
+  function updatePrefs(patch: Partial<SubagentPrefs>): void {
+    const current = getPrefs()
+    prefsStore.Set({
+      enabled: patch.enabled ?? current.enabled,
+      includeCompleted: patch.includeCompleted ?? current.includeCompleted,
+      showWhenSingle: patch.showWhenSingle ?? current.showWhenSingle,
+      sort: patch.sort ?? current.sort,
+    })
+    dataChanged.Fire()
+  }
+
+  function getCache(serverId: string): ServerCache {
+    let cache = caches.get(serverId)
+    if (!cache) {
+      cache = createServerCache()
+      caches.set(serverId, cache)
+    }
+    return cache
+  }
+
+  function getUiState(serverId: string, sessionId: string): SessionUiState {
+    const key = `${serverId}\n${sessionId}`
+    let state = uiStates.get(key)
+    if (!state) {
+      state = { expanded: {}, seeded: false, showAllFinished: false }
+      uiStates.set(key, state)
+    }
+    return state
+  }
+
+  function resolveServerId(sessionId: string): string {
+    return Sessions.Get(sessionId)?.serverId ?? Servers.Current() ?? "local"
+  }
+
+  function makeDataSource(serverId: string, now: number): SubagentDataSource {
+    const cache = getCache(serverId)
+    const merged = new Map<string, SubagentSessionInfo>()
+
+    for (const [id, info] of cache.sessions) {
+      merged.set(id, info)
+      if (info.parentID) cache.knownSubagentIds.add(id)
+    }
+
+    const hostSessions = Sessions.List({ server: serverId })
+    const hostById = new Map<string, Session>()
+    for (const s of hostSessions) {
+      hostById.set(s.id, s)
+      if (s.parentId) cache.knownSubagentIds.add(s.id)
+      merged.set(s.id, sessionFromHost(s, merged.get(s.id), now))
+    }
+
+    const list = Array.from(merged.values())
+    const familyIds = list.map((s) => s.id)
+
+    return {
+      family: () => familyIds,
+      list: () => list,
+      get: (id) => merged.get(id),
+      status: (id) => {
+        const host = hostById.get(id) ?? Sessions.Get(id, serverId)
+        if (
+          host &&
+          (host.busy ||
+            host.status === "busy" ||
+            host.status === "waiting-permission" ||
+            host.status === "waiting-question")
+        ) {
+          return "running"
+        }
+        return cache.active.has(id) ? "running" : "idle"
+      },
+      messages: (id) => cache.messages.get(id) ?? [],
+    }
+  }
+
+  function getSubagentsForSession(
+    serverId: string,
+    sessionId: string,
+    prefs: SubagentPrefs,
+    now = Date.now(),
+  ): SubagentItem[] {
+    return collectSubagents({
+      rootSessionId: sessionId,
+      background: [],
+      source: makeDataSource(serverId, now),
+      includeCompleted: prefs.includeCompleted,
+      sort: prefs.sort,
+      now,
+    })
+  }
+
+  function evictSession(serverId: string, sessionId: string): boolean {
+    const cache = getCache(serverId)
+    const hadSession = cache.sessions.delete(sessionId)
+    const hadActive = cache.active.delete(sessionId)
+    const hadMessages = cache.messages.delete(sessionId)
+    const hadKnown = cache.knownSubagentIds.delete(sessionId)
+
+    if (hadActive) {
+      cache.activeRevision += 1
+    }
+
+    cache.syncedChildren.delete(sessionId)
+    cache.syncedMessages.delete(sessionId)
+    cache.pendingMessageRefresh.delete(sessionId)
+    cache.lastMessageFetchAt.delete(sessionId)
+    cache.lastMessagesVersion.delete(sessionId)
+
+    const msgTimer = cache.messageTimers.get(sessionId)
+    if (msgTimer != null) {
+      clearTimeout(msgTimer)
+      cache.messageTimers.delete(sessionId)
+    }
+    const childTimer = cache.childrenTimers.get(sessionId)
+    if (childTimer != null) {
+      clearTimeout(childTimer)
+      cache.childrenTimers.delete(sessionId)
+    }
+
+    uiStates.delete(`${serverId}\n${sessionId}`)
+    if (lastPopoverSession?.serverId === serverId && lastPopoverSession?.sessionId === sessionId) {
+      lastPopoverSession = undefined
+    }
+
+    return hadSession || hadActive || hadMessages || hadKnown
+  }
+
+  function fetchActive(serverId: string): void {
+    if (disposed || !Server.IsLive()) return
+    const cache = getCache(serverId)
+    if (cache.activeInflight) return
+    cache.activeInflight = true
+    cache.activeRevision += 1
+    const requestRevision = cache.activeRevision
+
+    task.spawn(async () => {
+      try {
+        const res = await Server.RequestAsync<{ data?: Record<string, { type?: string }> }>(
+          "GET",
+          "/api/session/active",
+          undefined,
+          { server: serverId },
+        )
+        if (disposed || cache.activeRevision !== requestRevision) return
+        if (res.ok && res.json) {
+          const payload = asRecord(res.json.data) ?? asRecord(res.json)
+          if (payload) {
+            cache.active.clear()
+            for (const [sid, entry] of Object.entries(payload)) {
+              const rec = asRecord(entry)
+              if (rec?.type === "running" || entry === "running") {
+                cache.active.add(sid)
+              }
+            }
+            cache.activeLoaded = true
+            dataChanged.Fire()
+          }
+        }
+      } finally {
+        cache.activeInflight = false
+      }
+    })
+  }
+
+  function fetchSessionInfo(serverId: string, sessionId: string): void {
+    if (disposed || !Server.IsLive()) return
+    const cache = getCache(serverId)
+
+    task.spawn(async () => {
+      const res = await Server.RequestAsync<{ data?: unknown }>(
+        "GET",
+        `/api/session/${Server.EncodeUri(sessionId)}`,
+        undefined,
+        { server: serverId },
+      )
+      if (disposed || !res.ok || !res.json) return
+      const parsed = parseSessionInfo(res.json.data ?? res.json)
+      if (!parsed) return
+      cache.sessions.set(parsed.id, parsed)
+      if (parsed.parentID) cache.knownSubagentIds.add(parsed.id)
+      dataChanged.Fire()
+    })
+  }
+
+  function fetchChildren(serverId: string, parentId: string, depth = 0): void {
+    if (disposed || !Server.IsLive()) return
+    const cache = getCache(serverId)
+    if (cache.inflightChildren.has(parentId)) return
+    cache.inflightChildren.add(parentId)
+    cache.syncedChildren.add(parentId)
+
+    task.spawn(async () => {
+      try {
+        const res = await Server.RequestAsync<{
+          data?: unknown[]
+          cursor?: { previous?: string | null; next?: string | null }
+        }>(
+          "GET",
+          `/api/session?parentID=${Server.EncodeUri(parentId)}&order=desc&limit=${CHILD_FETCH_LIMIT}`,
+          undefined,
+          { server: serverId },
+        )
+        if (disposed) return
+        if (!res.ok) {
+          cache.syncedChildren.delete(parentId)
+          return
+        }
+        const rawList = Array.isArray(res.json?.data) ? res.json.data : []
+        const isComplete = !res.json?.cursor?.next && rawList.length < CHILD_FETCH_LIMIT
+        let changed = false
+        const discovered: SubagentSessionInfo[] = []
+        const returnedIds = new Set<string>()
+        for (const raw of rawList) {
+          const parsed = parseSessionInfo(raw)
+          if (!parsed) continue
+          returnedIds.add(parsed.id)
+          cache.sessions.set(parsed.id, parsed)
+          if (parsed.parentID) cache.knownSubagentIds.add(parsed.id)
+          discovered.push(parsed)
+          changed = true
+        }
+
+        if (isComplete) {
+          const staleIds: string[] = []
+          for (const [id, existing] of cache.sessions) {
+            if (existing.parentID === parentId && !returnedIds.has(id)) {
+              staleIds.push(id)
+            }
+          }
+          for (const staleId of staleIds) {
+            if (evictSession(serverId, staleId)) {
+              changed = true
+            }
+          }
+        }
+
+        if (changed) {
+          dataChanged.Fire()
+        }
+
+        // Recursively fetch nested grandchildren for active and recent finished children.
+        if (depth < MAX_SYNC_DEPTH) {
+          let finishedQueued = 0
+          for (const child of discovered) {
+            if (child.time?.archived != null) continue
+            const isRunning = cache.active.has(child.id) || Sessions.Get(child.id, serverId)?.busy === true
+            if (!isRunning) {
+              if (finishedQueued >= DEFAULT_MAX_FINISHED) continue
+              finishedQueued += 1
+            }
+            if (!cache.syncedChildren.has(child.id)) {
+              fetchChildren(serverId, child.id, depth + 1)
+            }
+          }
+        }
+      } finally {
+        cache.inflightChildren.delete(parentId)
+      }
+    })
+  }
+
+  function scheduleChildrenRefresh(serverId: string, parentId: string, delayMs = 200): void {
+    if (disposed || !Server.IsLive()) return
+    const cache = getCache(serverId)
+    const existing = cache.childrenTimers.get(parentId)
+    if (existing != null) clearTimeout(existing)
+    const timerId = setTimeout(() => {
+      cache.childrenTimers.delete(parentId)
+      fetchChildren(serverId, parentId)
+    }, delayMs)
+    cache.childrenTimers.set(parentId, timerId)
+  }
+
+  function fetchMessages(serverId: string, sessionId: string): void {
+    if (disposed || !Server.IsLive()) return
+    const cache = getCache(serverId)
+    if (cache.inflightMessages.has(sessionId)) {
+      cache.pendingMessageRefresh.add(sessionId)
+      return
+    }
+    cache.pendingMessageRefresh.delete(sessionId)
+    cache.inflightMessages.add(sessionId)
+    cache.syncedMessages.add(sessionId)
+    cache.lastMessageFetchAt.set(sessionId, Date.now())
+
+    task.spawn(async () => {
+      try {
+        const res = await Server.RequestAsync<{ data?: SubagentMessageInfo[] }>(
+          "GET",
+          `/api/session/${Server.EncodeUri(sessionId)}/message?limit=${MESSAGE_FETCH_LIMIT}&order=desc`,
+          undefined,
+          { server: serverId },
+        )
+        if (disposed) return
+        if (!res.ok) {
+          cache.syncedMessages.delete(sessionId)
+          return
+        }
+        const rawList = Array.isArray(res.json?.data) ? res.json.data : []
+        // Server returns newest-first for order=desc; reverse into chronological order for preview extraction.
+        const chronological = rawList.slice().reverse()
+        cache.messages.set(sessionId, chronological)
+        dataChanged.Fire()
+      } finally {
+        cache.inflightMessages.delete(sessionId)
+        if (!disposed && cache.pendingMessageRefresh.delete(sessionId)) {
+          fetchMessages(serverId, sessionId)
+        }
+      }
+    })
+  }
+
+  function scheduleMessagesRefresh(serverId: string, sessionId: string, delayMs: number): void {
+    if (disposed || !Server.IsLive()) return
+    const cache = getCache(serverId)
+    const existing = cache.messageTimers.get(sessionId)
+    if (existing != null) {
+      if (delayMs >= 500) return
+      clearTimeout(existing)
+    }
+    const timerId = setTimeout(() => {
+      cache.messageTimers.delete(sessionId)
+      fetchMessages(serverId, sessionId)
+    }, delayMs)
+    cache.messageTimers.set(sessionId, timerId)
+  }
+
+  function ensureRootSynced(serverId: string, rootSessionId: string): void {
+    if (disposed || !Server.IsLive()) return
+    const cache = getCache(serverId)
+    const needsActive = !cache.activeLoaded && !cache.activeInflight
+    const needsChildren =
+      !cache.syncedChildren.has(rootSessionId) && !cache.inflightChildren.has(rootSessionId)
+    if (!needsActive && !needsChildren) return
+
+    task.defer(() => {
+      if (disposed) return
+      if (!cache.activeLoaded && !cache.activeInflight) {
+        fetchActive(serverId)
+      }
+      if (!cache.syncedChildren.has(rootSessionId) && !cache.inflightChildren.has(rootSessionId)) {
+        fetchChildren(serverId, rootSessionId, 0)
+      }
+    })
+  }
+
+  function ensureVisibleSynced(serverId: string, visible: readonly SubagentItem[]): void {
+    if (disposed || !Server.IsLive()) return
+    const cache = getCache(serverId)
+    const needMsgs: string[] = []
+    const needChildren: Array<{ id: string; depth: number }> = []
+
+    for (const item of visible) {
+      if (!cache.syncedMessages.has(item.id) && !cache.inflightMessages.has(item.id)) {
+        needMsgs.push(item.id)
+      }
+      if (
+        item.depth < MAX_SYNC_DEPTH &&
+        !cache.syncedChildren.has(item.id) &&
+        !cache.inflightChildren.has(item.id)
+      ) {
+        needChildren.push({ id: item.id, depth: item.depth + 1 })
+      }
+    }
+
+    if (needMsgs.length === 0 && needChildren.length === 0) return
+
+    task.defer(() => {
+      if (disposed) return
+      for (const id of needMsgs) {
+        fetchMessages(serverId, id)
+      }
+      for (const entry of needChildren) {
+        fetchChildren(serverId, entry.id, entry.depth)
+      }
+    })
+  }
+
+  function ensureTickTimer(): void {
+    if (disposed || tickTimer != null) return
+    tickTimer = setInterval(() => {
+      if (disposed) return
+      const now = Date.now()
+      const routed = Sessions.Routed()
+      const panelVisible =
+        routed != null && Layout.PanelState(PANEL_TAB_ID, routed.id) === "visible"
+      const popoverActive =
+        lastPopoverSession != null && now - lastPopoverSession.renderedAt < POPOVER_ACTIVE_WINDOW_MS
+
+      const target = popoverActive
+        ? { serverId: lastPopoverSession!.serverId, sessionId: lastPopoverSession!.sessionId }
+        : panelVisible && routed
+          ? { serverId: routed.serverId, sessionId: routed.id }
+          : undefined
+
+      if (!target) {
+        if (tickTimer != null) {
+          clearInterval(tickTimer)
+          tickTimer = null
+        }
+        return
+      }
+
+      const prefs = getPrefs()
+      const items = getSubagentsForSession(target.serverId, target.sessionId, prefs, now)
+      const running = items.filter((item) => item.state === "running")
+      if (running.length === 0) {
+        if (tickTimer != null) {
+          clearInterval(tickTimer)
+          tickTimer = null
+        }
+        return
+      }
+
+      tickCount += 1
+      uiChanged.Fire()
+
+      if (tickCount % 3 === 0) {
+        const cache = getCache(target.serverId)
+        for (const item of running) {
+          const lastAt = cache.lastMessageFetchAt.get(item.id) ?? 0
+          if (now - lastAt >= MESSAGE_POLL_FALLBACK_MS) {
+            fetchMessages(target.serverId, item.id)
+          }
+        }
+      }
+    }, 1_000)
+  }
+
+  function formatModelLabel(item: SubagentItem): string | undefined {
+    if (!item.model) return undefined
+    if (item.providerId) {
+      const info = Models.Get(item.providerId, item.model)
+      if (info?.modelName) return info.modelName
+    }
+    return item.model
+  }
+
+  function buildListView(
+    view: View,
+    opts: {
+      readonly serverId: string
+      readonly sessionId: string
+      readonly mode: "popover" | "panel"
+      readonly onOpenSession: (id: string) => void
+      readonly onPinPanel?: () => void
+    },
+  ): UiNode | null {
+    const { serverId, sessionId, mode, onOpenSession, onPinPanel } = opts
+    ensureRootSynced(serverId, sessionId)
+
+    const now = Date.now()
+    if (mode === "popover") {
+      lastPopoverSession = { serverId, sessionId, renderedAt: now }
+    }
+
+    const dataVer = dataChanged.Version()
+    const uiVer = uiChanged.Version()
+    const prefsVer = prefsStore.Version()
+    const localeId = I18n.Locale().id
+    const dark = view.dark
+
+    const memoKey = `sap-list:${mode}:${serverId}:${sessionId}`
+    const memoVersion = `${dataVer}:${uiVer}:${prefsVer}:${localeId}:${dark}`
+
+    return view.Memo(memoKey, memoVersion, () => {
+      const prefs = getPrefs()
+      const items = getSubagentsForSession(serverId, sessionId, prefs, now)
+      const uiState = getUiState(serverId, sessionId)
+      const { visible, hiddenCount } = partitionVisibleSubagents(items, {
+        maxFinished: DEFAULT_MAX_FINISHED,
+        showAll: uiState.showAllFinished,
+      })
+
+      if (!uiState.seeded && visible.length > 0) {
+        const initial = resolveInitialExpanded(visible)
+        const next: Record<string, boolean> = {}
+        for (const id of initial) {
+          next[id] = true
+        }
+        uiState.expanded = next
+        uiState.seeded = true
+      }
+
+      ensureVisibleSynced(serverId, visible)
+
+      if (items.some((item) => item.state === "running")) {
+        ensureTickTimer()
+      }
+
+      return renderSubagentList({
+        view,
+        i18n: I18n,
+        mode,
+        items,
+        visible,
+        hiddenCount,
+        showAllFinished: uiState.showAllFinished,
+        sort: prefs.sort,
+        now,
+        expanded: uiState.expanded,
+        formatModel: formatModelLabel,
+        onChangeSort: (nextSort) => updatePrefs({ sort: nextSort }),
+        onToggleRow: (id) => {
+          const next = uiState.expanded[id] !== true
+          uiState.expanded = { ...uiState.expanded, [id]: next }
+          uiChanged.Fire()
+          if (next) {
+            fetchMessages(serverId, id)
+          }
+        },
+        onToggleAll: (expand) => {
+          const next: Record<string, boolean> = { ...uiState.expanded }
+          for (const item of visible) {
+            next[item.id] = expand
+          }
+          uiState.expanded = next
+          uiChanged.Fire()
+        },
+        onToggleShowAll: (showAll) => {
+          uiState.showAllFinished = showAll
+          uiChanged.Fire()
+        },
+        onOpenSession,
+        onPinPanel,
+      })
+    })
+  }
+
+  // Subscribe to host & server reactivity ---------------------------------------------------------
+
+  prefsStore.Changed.Connect(() => {
+    dataChanged.Fire()
+  })
+
+  I18n.Changed.Connect(() => {
+    dataChanged.Fire()
+  })
+
+  Models.Changed.Connect(() => {
+    uiChanged.Fire()
+  })
+
+  Sessions.RoutedChanged.Connect((session) => {
+    if (session) {
+      const cache = getCache(session.serverId)
+      cache.syncedChildren.delete(session.id)
+      fetchActive(session.serverId)
+      fetchChildren(session.serverId, session.id, 0)
+    }
+    dataChanged.Fire()
+  })
+
+  Sessions.Changed.Connect((session) => {
+    const cache = getCache(session.serverId)
+    const wasActive = cache.active.has(session.id)
+    const isBusy =
+      session.busy ||
+      session.status === "busy" ||
+      session.status === "waiting-permission" ||
+      session.status === "waiting-question"
+
+    if (session.parentId) {
+      cache.knownSubagentIds.add(session.id)
+    }
+
+    if (isBusy) {
+      if (!wasActive) {
+        cache.active.add(session.id)
+        cache.activeRevision += 1
+      }
+    } else {
+      if (wasActive) {
+        cache.active.delete(session.id)
+        cache.activeRevision += 1
+      }
+      const isSubagent = cache.knownSubagentIds.has(session.id)
+      const cached = cache.sessions.get(session.id)
+      if (isSubagent && (wasActive || !cached)) {
+        fetchSessionInfo(session.serverId, session.id)
+        scheduleMessagesRefresh(session.serverId, session.id, 200)
+      }
+    }
+
+    if (cache.knownSubagentIds.has(session.id)) {
+      const prevMsgVer = cache.lastMessagesVersion.get(session.id)
+      if (prevMsgVer !== session.messagesVersion) {
+        cache.lastMessagesVersion.set(session.id, session.messagesVersion)
+        if (prevMsgVer != null) {
+          scheduleMessagesRefresh(session.serverId, session.id, 400)
+        }
+      }
+    }
+
+    dataChanged.Fire()
+  })
+
+  function syncOpenSessions(): void {
+    const syncedServers = new Set<string>()
+    const routed = Sessions.Routed()
+    const targets: Session[] = []
+    if (routed) targets.push(routed)
+    for (const open of Sessions.Open()) {
+      if (!routed || open.id !== routed.id || open.serverId !== routed.serverId) {
+        targets.push(open)
+      }
+    }
+    for (const session of targets) {
+      if (!syncedServers.has(session.serverId)) {
+        syncedServers.add(session.serverId)
+        fetchActive(session.serverId)
+      }
+      fetchChildren(session.serverId, session.id, 0)
+    }
+  }
+
+  Server.Connected.Connect((connected) => {
+    if (!connected) return
+    for (const cache of caches.values()) {
+      cache.activeLoaded = false
+      cache.syncedChildren.clear()
+      cache.syncedMessages.clear()
+    }
+    syncOpenSessions()
+    dataChanged.Fire()
+  })
+
+  Server.OnEvent("session.", { allServers: true }).Connect((event) => {
+    const serverId = event.server ?? event.serverId ?? Servers.Current() ?? "local"
+    const cache = getCache(serverId)
+    const data = asRecord(event.data)
+    if (!data) return
+
+    const sessionId = asString(data.sessionID) ?? asString(data.id)
+    const now = Date.now()
+
+    switch (event.type) {
+      case "session.created": {
+        const parentID = asString(data.parentID)
+        if (!sessionId || !parentID) return
+        cache.knownSubagentIds.add(sessionId)
+        const modelObj = asRecord(data.model)
+        const existing = cache.sessions.get(sessionId)
+        cache.sessions.set(sessionId, {
+          id: sessionId,
+          parentID,
+          title: asString(data.title) ?? existing?.title,
+          agent: asString(data.agent) ?? existing?.agent,
+          model: modelObj
+            ? {
+                id: asString(modelObj.id),
+                modelID: asString(modelObj.modelID),
+                providerID: asString(modelObj.providerID),
+                variant: asString(modelObj.variant),
+              }
+            : existing?.model,
+          outcome: existing?.outcome,
+          time: existing?.time ?? { created: now, updated: now },
+        })
+        scheduleChildrenRefresh(serverId, parentID, 200)
+        dataChanged.Fire()
+        return
+      }
+
+      case "session.renamed": {
+        if (!sessionId) return
+        const title = asString(data.title)
+        const existing = cache.sessions.get(sessionId)
+        if (existing && title) {
+          cache.sessions.set(sessionId, { ...existing, title })
+          dataChanged.Fire()
+        }
+        return
+      }
+
+      case "session.agent.selected": {
+        if (!sessionId) return
+        const agent = asString(data.agent)
+        const existing = cache.sessions.get(sessionId)
+        if (existing && agent) {
+          cache.sessions.set(sessionId, { ...existing, agent })
+          dataChanged.Fire()
+        }
+        return
+      }
+
+      case "session.model.selected": {
+        if (!sessionId) return
+        const modelObj = asRecord(data.model)
+        const existing = cache.sessions.get(sessionId)
+        if (existing && modelObj) {
+          cache.sessions.set(sessionId, {
+            ...existing,
+            model: {
+              id: asString(modelObj.id),
+              modelID: asString(modelObj.modelID),
+              providerID: asString(modelObj.providerID),
+              variant: asString(modelObj.variant),
+            },
+          })
+          dataChanged.Fire()
+        }
+        return
+      }
+
+      case "session.archived": {
+        if (!sessionId) return
+        const existing = cache.sessions.get(sessionId)
+        if (cache.active.delete(sessionId)) {
+          cache.activeRevision += 1
+        }
+        if (existing) {
+          cache.sessions.set(sessionId, {
+            ...existing,
+            time: {
+              created: existing.time?.created ?? now,
+              updated: now,
+              busy: existing.time?.busy,
+              idle: existing.time?.idle,
+              archived: now,
+            },
+          })
+          dataChanged.Fire()
+        }
+        return
+      }
+
+      case "session.unarchived": {
+        if (!sessionId) return
+        const existing = cache.sessions.get(sessionId)
+        if (existing) {
+          cache.sessions.set(sessionId, {
+            ...existing,
+            time: {
+              created: existing.time?.created ?? now,
+              updated: now,
+              busy: existing.time?.busy,
+              idle: existing.time?.idle,
+              archived: undefined,
+            },
+          })
+          dataChanged.Fire()
+        }
+        return
+      }
+
+      case "session.deleted": {
+        if (!sessionId) return
+        if (evictSession(serverId, sessionId)) {
+          dataChanged.Fire()
+        }
+        return
+      }
+
+      case "session.execution.started": {
+        if (!sessionId) return
+        cache.activeRevision += 1
+        cache.active.add(sessionId)
+        const existing = cache.sessions.get(sessionId)
+        if (existing) {
+          cache.sessions.set(sessionId, {
+            ...existing,
+            outcome: undefined,
+            time: {
+              created: existing.time?.created ?? now,
+              updated: now,
+              busy: existing.time?.busy ?? now,
+              idle: undefined,
+              archived: existing.time?.archived,
+            },
+          })
+        }
+        if (cache.knownSubagentIds.has(sessionId)) {
+          scheduleMessagesRefresh(serverId, sessionId, 400)
+        }
+        dataChanged.Fire()
+        return
+      }
+
+      case "session.execution.succeeded":
+      case "session.execution.failed":
+      case "session.execution.interrupted": {
+        if (!sessionId) return
+        cache.activeRevision += 1
+        cache.active.delete(sessionId)
+        const outcome: "succeeded" | "failed" | "interrupted" =
+          event.type === "session.execution.failed"
+            ? "failed"
+            : event.type === "session.execution.interrupted"
+              ? "interrupted"
+              : "succeeded"
+        const existing = cache.sessions.get(sessionId)
+        if (existing) {
+          cache.sessions.set(sessionId, {
+            ...existing,
+            outcome,
+            time: {
+              created: existing.time?.created ?? now,
+              updated: now,
+              busy: existing.time?.busy,
+              idle: now,
+              archived: existing.time?.archived,
+            },
+          })
+        }
+        if (cache.knownSubagentIds.has(sessionId)) {
+          fetchSessionInfo(serverId, sessionId)
+          scheduleMessagesRefresh(serverId, sessionId, 200)
+        }
+        dataChanged.Fire()
+        return
+      }
+
+      case "session.status": {
+        if (!sessionId) return
+        cache.activeRevision += 1
+        const statusObj = asRecord(data.status)
+        const statusType = asString(statusObj?.type)
+        if (statusType === "busy" || statusType === "retry") {
+          cache.active.add(sessionId)
+        } else if (statusType === "idle") {
+          cache.active.delete(sessionId)
+          if (cache.knownSubagentIds.has(sessionId)) {
+            fetchSessionInfo(serverId, sessionId)
+            scheduleMessagesRefresh(serverId, sessionId, 250)
+          }
+        }
+        dataChanged.Fire()
+        return
+      }
+
+      case "session.idle": {
+        if (!sessionId) return
+        cache.activeRevision += 1
+        cache.active.delete(sessionId)
+        if (cache.knownSubagentIds.has(sessionId)) {
+          fetchSessionInfo(serverId, sessionId)
+          scheduleMessagesRefresh(serverId, sessionId, 250)
+        }
+        dataChanged.Fire()
+        return
+      }
+
+      case "session.updated": {
+        if (!sessionId) return
+        if (cache.knownSubagentIds.has(sessionId) || cache.sessions.has(sessionId)) {
+          fetchSessionInfo(serverId, sessionId)
+        }
+        return
+      }
+
+      default: {
+        if (!sessionId || !cache.knownSubagentIds.has(sessionId)) return
+        if (IMMEDIATE_ACTIVITY_EVENTS.has(event.type)) {
+          scheduleMessagesRefresh(serverId, sessionId, 250)
+        } else if (THROTTLED_ACTIVITY_EVENTS.has(event.type)) {
+          scheduleMessagesRefresh(serverId, sessionId, 1_000)
+        }
+      }
+    }
+  })
+
+  // Seed initial sync for currently open / routed sessions on startup -----------------------------
+  syncOpenSessions()
+
+  // Cleanup timers on reload / disable / window close ---------------------------------------------
+  ctx.Disposing.Connect(() => {
+    disposed = true
+    if (tickTimer != null) {
+      clearInterval(tickTimer)
+      tickTimer = null
+    }
+    for (const cache of caches.values()) {
+      for (const timerId of cache.messageTimers.values()) clearTimeout(timerId)
+      for (const timerId of cache.childrenTimers.values()) clearTimeout(timerId)
+      cache.messageTimers.clear()
+      cache.childrenTimers.clear()
+      cache.pendingMessageRefresh.clear()
+    }
+  })
+
+  // Contributions ---------------------------------------------------------------------------------
+
+  ctx.AddPanel({
+    id: PANEL_TAB_ID,
+    title: I18n.T("panel.title"),
+    description: I18n.T("panel.description"),
+    icon: "task",
+    width: 340,
+    pane: "side",
+    mobile: {
+      title: I18n.T("panel.title"),
+      order: 48,
+      kind: "menu",
+      icon: "task",
+    },
+    onFocus: (props) => {
+      const serverId = resolveServerId(props.sessionId)
+      fetchActive(serverId)
+      fetchChildren(serverId, props.sessionId, 0)
+    },
+    render: (view, props) => {
+      const serverId = resolveServerId(props.sessionId)
+      return buildListView(view, {
+        serverId,
+        sessionId: props.sessionId,
+        mode: "panel",
+        onOpenSession: (childId) => {
+          Tabs.Open({ server: serverId, sessionId: childId, focus: true })
+        },
+      })
+    },
+  })
+
+  ctx.AddComposerPill({
+    id: "subagents",
+    show: (props) => {
+      const prefs = getPrefs()
+      if (!prefs.enabled) return null
+
+      const serverId = resolveServerId(props.sessionId)
+      const items = getSubagentsForSession(serverId, props.sessionId, prefs)
+      const summary = buildPillSummary(items, {
+        enabled: prefs.enabled,
+        showWhenSingle: prefs.showWhenSingle,
+      })
+      if (!summary) return null
+
+      const icon: IconName =
+        summary.runningCount > 0
+          ? "running"
+          : summary.failedCount > 0
+            ? "circle-x"
+            : summary.interruptedCount > 0
+              ? "warning"
+              : "task"
+
+      return {
+        label: summary.label,
+        title: summary.title,
+        icon,
+        tone: summary.tone,
+      }
+    },
+    renderMenu: (view, props) => {
+      const serverId = resolveServerId(props.sessionId)
+      return buildListView(view, {
+        serverId,
+        sessionId: props.sessionId,
+        mode: "popover",
+        onPinPanel: () => {
+          Layout.OpenPanel(PANEL_TAB_ID, { sessionId: props.sessionId })
+          Popover.Close()
+        },
+        onOpenSession: (childId) => {
+          Tabs.Open({ server: serverId, sessionId: childId, focus: true })
+          Popover.Close()
+        },
+      })
+    },
+  })
+
+  ctx.AddCommand({
+    id: "toggle-panel",
+    title: I18n.T("command.togglePanel"),
+    keywords: "subagents tasks agents preview background",
+    section: "session",
+    slash: { name: "subagents" },
+    requiresSession: true,
+    enabled: () => Sessions.Routed() != null,
+    run: () => {
+      const session = Sessions.Routed()
+      if (session) {
+        Layout.TogglePanel(PANEL_TAB_ID, { sessionId: session.id })
+      }
+    },
+  })
+
+  ctx.AddMenuItem({
+    menu: "session.panel",
+    id: "open-panel",
+    title: I18n.T("menu.openPanel"),
+    icon: "task",
+    keybind: `${ctx.id}.toggle-panel`,
+    opened: (sessionId) => Layout.PanelState(PANEL_TAB_ID, sessionId) !== "closed",
+    run: (sessionId) => {
+      const targetId = sessionId ?? Sessions.Routed()?.id
+      if (targetId) {
+        Layout.OpenPanel(PANEL_TAB_ID, { sessionId: targetId })
+      }
+    },
+  })
+
+  ctx.AddSettingsPage({
+    id: "subagent-preview",
+    page: "general",
+    title: I18n.T("settings.section"),
+    entries: [
+      {
+        id: "subagent-preview-enabled",
+        title: I18n.T("settings.enabled.title"),
+        description: I18n.T("settings.enabled.description"),
+        keywords: "subagent task background preview pill composer",
+      },
+      {
+        id: "subagent-preview-completed",
+        title: I18n.T("settings.completed.title"),
+        description: I18n.T("settings.completed.description"),
+        keywords: "subagent completed finished history",
+      },
+      {
+        id: "subagent-preview-single",
+        title: I18n.T("settings.single.title"),
+        description: I18n.T("settings.single.description"),
+        keywords: "subagent single one threshold",
+      },
+      {
+        id: "subagent-preview-sort",
+        title: I18n.T("settings.sort.title"),
+        description: I18n.T("settings.sort.description"),
+        keywords: "subagent sort order newest oldest status duration",
+      },
+    ],
+    render: (view) => {
+      const prefs = getPrefs()
+      const version = `${prefsStore.Version()}:${I18n.Locale().id}:${view.dark}`
+      return view.Memo("sap-settings", version, () =>
+        ui.settingsList({ title: I18n.T("settings.section") }, [
+          ui.settingsRow(
+            {
+              id: "subagent-preview-enabled",
+              title: I18n.T("settings.enabled.title"),
+              description: I18n.T("settings.enabled.description"),
+            },
+            ui.switch({
+              label: I18n.T("settings.enabled.title"),
+              checked: prefs.enabled,
+              onChange: view.Handler((ev) => updatePrefs({ enabled: ev.checked === true })),
+            }),
+          ),
+          ui.settingsRow(
+            {
+              id: "subagent-preview-completed",
+              title: I18n.T("settings.completed.title"),
+              description: I18n.T("settings.completed.description"),
+            },
+            ui.switch({
+              label: I18n.T("settings.completed.title"),
+              checked: prefs.includeCompleted,
+              onChange: view.Handler((ev) => updatePrefs({ includeCompleted: ev.checked === true })),
+            }),
+          ),
+          ui.settingsRow(
+            {
+              id: "subagent-preview-single",
+              title: I18n.T("settings.single.title"),
+              description: I18n.T("settings.single.description"),
+            },
+            ui.switch({
+              label: I18n.T("settings.single.title"),
+              checked: prefs.showWhenSingle,
+              onChange: view.Handler((ev) => updatePrefs({ showWhenSingle: ev.checked === true })),
+            }),
+          ),
+          ui.settingsRow(
+            {
+              id: "subagent-preview-sort",
+              title: I18n.T("settings.sort.title"),
+              description: I18n.T("settings.sort.description"),
+            },
+            ui.select({
+              label: I18n.T("settings.sort.title"),
+              value: prefs.sort,
+              options: buildSortOptions(I18n),
+              onChange: view.Handler((ev) => {
+                if (isSubagentSort(ev.value)) updatePrefs({ sort: ev.value })
+              }),
+            }),
+          ),
+        ]),
+      )
+    },
+  })
+})

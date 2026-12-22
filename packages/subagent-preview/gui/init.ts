@@ -14,13 +14,13 @@ import {
   type SubagentWaitingState,
 } from "./subagents"
 import {
-  buildFinishedSummaryPrompt,
+  createSummaryQueue,
   getSummaryAnchor,
-  parseFinishedSummary,
-  pickFastSummaryModel,
   pruneSummaryCache,
+  resolveActivePreviewRoot,
   type CachedSummaryEntry,
   type SummaryCatalogModel,
+  type SummaryQueueJob,
 } from "./summary"
 import {
   buildSortOptions,
@@ -34,19 +34,6 @@ interface SubagentPrefs {
   showWhenSingle: boolean
   sort: SubagentSort
   summarizeFinished: boolean
-}
-
-interface SummaryQueueTask {
-  readonly dedupKey: string
-  readonly serverId: string
-  readonly sessionId: string
-  readonly directory?: string
-  readonly anchor: string
-  readonly finishedAt?: number
-  readonly title?: string
-  readonly agent?: string
-  readonly state: "done" | "interrupted"
-  readonly preferredProviderID?: string
 }
 
 interface ServerCache {
@@ -249,17 +236,11 @@ export default plugin.defineWindow((ctx) => {
   const summaryCache = new Map<string, CachedSummaryEntry>()
   const catalogByScope = new Map<string, SummaryCatalogModel[]>()
   const catalogInflight = new Map<string, Promise<SummaryCatalogModel[]>>()
-  const inflightSummaries = new Set<string>()
-  const attemptedSummaries = new Set<string>()
-  const pendingSummaries: SummaryQueueTask[] = []
-  const queuedSummaryKeys = new Set<string>()
-  const activeSummaryTasks = new Set<TaskHandle>()
   const visibleByRoot = new Map<string, Set<string>>()
 
   let disposed = false
   let writingSummariesStore = false
   let lastPopoverSession: { serverId: string; sessionId: string; renderedAt: number } | undefined
-  let lastRenderedRoot: { serverId: string; sessionId: string } | undefined
   let tickTimer: number | null = null
   let tickCount = 0
 
@@ -318,37 +299,11 @@ export default plugin.defineWindow((ctx) => {
     }
   }
 
-  function clearPendingSummaries(): void {
-    pendingSummaries.length = 0
-    queuedSummaryKeys.clear()
-  }
-
-  function removePendingSummariesForSession(serverId: string, sessionId: string): void {
-    const prefix = `${serverId}\n${sessionId}\n`
-    for (let i = pendingSummaries.length - 1; i >= 0; i -= 1) {
-      if (pendingSummaries[i].dedupKey.startsWith(prefix)) {
-        queuedSummaryKeys.delete(pendingSummaries[i].dedupKey)
-        pendingSummaries.splice(i, 1)
-      }
-    }
-  }
-
-  function recordAttemptedSummary(dedupKey: string): void {
-    if (attemptedSummaries.has(dedupKey)) return
-    if (attemptedSummaries.size >= MAX_ATTEMPTED_SUMMARIES) {
-      const oldest = attemptedSummaries.values().next().value
-      if (oldest !== undefined) {
-        attemptedSummaries.delete(oldest)
-      }
-    }
-    attemptedSummaries.add(dedupKey)
-  }
-
   function updatePrefs(patch: Partial<SubagentPrefs>): void {
     const current = getPrefs()
     const nextSummarize = patch.summarizeFinished ?? current.summarizeFinished
     if (!nextSummarize) {
-      clearPendingSummaries()
+      summaryQueue.clearPending()
     }
     prefsStore.Set({
       enabled: patch.enabled ?? current.enabled,
@@ -485,32 +440,88 @@ export default plugin.defineWindow((ctx) => {
     visibleByRoot.set(key, ids)
   }
 
-  function findVisibleRootForSubagent(serverId: string, sessionId: string): string | undefined {
+  function getActivePreviewRoot(
+    now = Date.now(),
+  ): { readonly serverId: string; readonly sessionId: string } | undefined {
     const routed = Sessions.Routed()
+    const panelVisible =
+      routed != null && Layout.PanelState(PANEL_TAB_ID, routed.id) === "visible"
+    return resolveActivePreviewRoot({
+      routed: routed ? { serverId: routed.serverId, sessionId: routed.id } : null,
+      panelVisible,
+      lastPopover: lastPopoverSession,
+      now,
+      popoverActiveWindowMs: POPOVER_ACTIVE_WINDOW_MS,
+    })
+  }
+
+  function isSessionRunning(serverId: string, sessionId: string): boolean {
+    const cache = getCache(serverId)
+    if (cache.active.has(sessionId)) return true
+    const host = Sessions.Get(sessionId, serverId)
+    return Boolean(
+      host &&
+        (host.busy ||
+          host.status === "busy" ||
+          host.status === "waiting-permission" ||
+          host.status === "waiting-question"),
+    )
+  }
+
+  function getCurrentAnchorForSession(
+    serverId: string,
+    sessionId: string,
+    fallbackFinishedAt?: number,
+  ): string | undefined {
+    const cache = getCache(serverId)
+    const messages = cache.messages.get(sessionId)
+    if (!messages || messages.length === 0) return undefined
+    const currentInfo = cache.sessions.get(sessionId)
+    const currentHost = Sessions.Get(sessionId, serverId)
+    const mergedInfo = currentHost
+      ? sessionFromHost(currentHost, currentInfo, fallbackFinishedAt ?? Date.now())
+      : currentInfo
+    const finishedAt = mergedInfo?.time?.idle ?? mergedInfo?.time?.updated ?? fallbackFinishedAt
+    return getSummaryAnchor(messages, finishedAt)
+  }
+
+  function findVisibleRootForSubagent(serverId: string, sessionId: string): string | undefined {
+    const activeRoot = getActivePreviewRoot()
+    if (!activeRoot || activeRoot.serverId !== serverId) return undefined
+    const visibleIds = visibleByRoot.get(sessionCompositeKey(activeRoot.serverId, activeRoot.sessionId))
+    return visibleIds?.has(sessionId) ? activeRoot.sessionId : undefined
+  }
+
+  function isSummaryJobEligible(job: SummaryQueueJob): boolean {
+    if (disposed || !Server.IsLive() || !isServerConnected(job.serverId)) return false
+    if (!getPrefs().summarizeFinished) return false
+
+    if (!findVisibleRootForSubagent(job.serverId, job.sessionId)) return false
+    if (isSessionRunning(job.serverId, job.sessionId)) return false
+
+    const cache = getCache(job.serverId)
+    if (!cache.syncedMessages.has(job.sessionId)) return false
     if (
-      routed &&
-      routed.serverId === serverId &&
-      visibleByRoot.get(sessionCompositeKey(serverId, routed.id))?.has(sessionId)
+      cache.inflightMessages.has(job.sessionId) ||
+      cache.messageTimers.has(job.sessionId) ||
+      cache.pendingMessageRefresh.has(job.sessionId)
     ) {
-      return routed.id
+      return false
     }
+
+    const currentInfo = cache.sessions.get(job.sessionId)
+    const currentHost = Sessions.Get(job.sessionId, job.serverId)
     if (
-      lastPopoverSession &&
-      lastPopoverSession.serverId === serverId &&
-      visibleByRoot
-        .get(sessionCompositeKey(serverId, lastPopoverSession.sessionId))
-        ?.has(sessionId)
+      currentInfo?.outcome === "failed" ||
+      currentInfo?.time?.archived != null ||
+      currentHost?.status === "error" ||
+      currentHost?.lastErrorStatus != null
     ) {
-      return lastPopoverSession.sessionId
+      return false
     }
-    if (
-      lastRenderedRoot &&
-      lastRenderedRoot.serverId === serverId &&
-      visibleByRoot.get(sessionCompositeKey(serverId, lastRenderedRoot.sessionId))?.has(sessionId)
-    ) {
-      return lastRenderedRoot.sessionId
-    }
-    return undefined
+
+    const currentAnchor = getCurrentAnchorForSession(job.serverId, job.sessionId, job.finishedAt)
+    return currentAnchor === job.anchor
   }
 
   function makeDataSource(
@@ -592,157 +603,51 @@ export default plugin.defineWindow((ctx) => {
     })
   }
 
-  function runSummaryTask(job: SummaryQueueTask): void {
-    if (disposed || !isServerConnected(job.serverId)) return
-
-    inflightSummaries.add(job.dedupKey)
-    let handle: TaskHandle | undefined
-    handle = task.spawn(async () => {
-      let attempted = false
-      try {
-        if (disposed || !getPrefs().summarizeFinished) return
-
-        const cache = getCache(job.serverId)
-        const messages = cache.messages.get(job.sessionId)
-        if (!messages || messages.length === 0) {
-          attempted = true
-          return
-        }
-
-        const host = Sessions.Get(job.sessionId, job.serverId)
-        const isNowRunning =
-          cache.active.has(job.sessionId) ||
-          Boolean(
-            host &&
-              (host.busy ||
-                host.status === "busy" ||
-                host.status === "waiting-permission" ||
-                host.status === "waiting-question"),
-          )
-        if (isNowRunning) return
-
-        const prompt = buildFinishedSummaryPrompt({
-          title: job.title,
-          agent: job.agent,
-          state: job.state,
-          messages,
-        })
-        if (!prompt) {
-          attempted = true
-          return
-        }
-
-        const catalog = await loadCatalog(job.serverId, job.directory)
-        if (disposed || !getPrefs().summarizeFinished) return
-
-        const preferredProviderID =
-          job.preferredProviderID ?? host?.providerId ?? Sessions.Routed()?.providerId
-        const target = pickFastSummaryModel(catalog, preferredProviderID)
-        if (!target) {
-          attempted = true
-          return
-        }
-
-        const requestOpts: ServerRequestOptions = {
-          server: job.serverId,
-          timeout: SUMMARY_REQUEST_TIMEOUT_SEC,
-        }
-        if (job.directory) requestOpts.directory = job.directory
-
-        attempted = true
-        const res = await Server.RequestAsync<{ data?: { text?: string }; text?: string }>(
-          "POST",
-          "/api/experimental/generate/text",
-          {
-            model: { providerID: target.providerID, id: target.id },
-            prompt,
-          },
-          requestOpts,
-        )
-        if (disposed || !res.ok || !res.json) return
-
-        const rawText =
-          typeof res.json.data?.text === "string"
-            ? res.json.data.text
-            : typeof res.json.text === "string"
-              ? res.json.text
-              : ""
-        const parsed = parseFinishedSummary(rawText)
-        if (!parsed) return
-
-        const currentCache = getCache(job.serverId)
-        const latestMessages = currentCache.messages.get(job.sessionId)
-        if (!latestMessages || latestMessages.length === 0) return
-
-        const currentHost = Sessions.Get(job.sessionId, job.serverId)
-        const stillRunning =
-          currentCache.active.has(job.sessionId) ||
-          Boolean(
-            currentHost &&
-              (currentHost.busy ||
-                currentHost.status === "busy" ||
-                currentHost.status === "waiting-permission" ||
-                currentHost.status === "waiting-question"),
-          )
-        if (stillRunning) return
-
-        const currentInfo = currentCache.sessions.get(job.sessionId)
-        const mergedInfo = currentHost
-          ? sessionFromHost(currentHost, currentInfo, job.finishedAt ?? Date.now())
-          : currentInfo
-        const latestFinishedAt =
-          mergedInfo?.time?.idle ?? mergedInfo?.time?.updated ?? job.finishedAt
-        const currentAnchor = getSummaryAnchor(latestMessages, latestFinishedAt)
-        if (currentAnchor !== job.anchor) return
-
-        summaryCache.set(sessionCompositeKey(job.serverId, job.sessionId), {
-          text: parsed,
-          anchor: job.anchor,
-          updatedAt: Date.now(),
-        })
-        persistSummaryCache()
-        dataChanged.Fire()
-      } catch {
-        // Fail silently back to the deterministic fallback; never show error toasts.
-        attempted = true
-      } finally {
-        if (attempted) {
-          recordAttemptedSummary(job.dedupKey)
-        }
-        inflightSummaries.delete(job.dedupKey)
-        if (handle) {
-          activeSummaryTasks.delete(handle)
-        }
-        if (!disposed) {
-          drainSummaryQueue()
-        }
-      }
-    })
-    activeSummaryTasks.add(handle)
-  }
-
-  function drainSummaryQueue(): void {
-    if (disposed) return
-    if (!getPrefs().summarizeFinished) {
-      clearPendingSummaries()
-      return
-    }
-    while (inflightSummaries.size < MAX_CONCURRENT_SUMMARIES && pendingSummaries.length > 0) {
-      const job = pendingSummaries.shift()!
-      queuedSummaryKeys.delete(job.dedupKey)
-      if (inflightSummaries.has(job.dedupKey) || attemptedSummaries.has(job.dedupKey)) {
-        continue
-      }
-      if (!findVisibleRootForSubagent(job.serverId, job.sessionId)) {
-        continue
-      }
+  const summaryQueue = createSummaryQueue({
+    maxConcurrent: MAX_CONCURRENT_SUMMARIES,
+    maxAttempted: MAX_ATTEMPTED_SUMMARIES,
+    isEligible: isSummaryJobEligible,
+    hasCachedSummary: (job) => {
       const existing = summaryCache.get(sessionCompositeKey(job.serverId, job.sessionId))
-      if (existing && existing.anchor === job.anchor) {
-        continue
+      return Boolean(existing && existing.anchor === job.anchor)
+    },
+    getMessages: (job) => getCache(job.serverId).messages.get(job.sessionId),
+    getPreferredProviderId: (job) =>
+      job.preferredProviderID ??
+      Sessions.Get(job.sessionId, job.serverId)?.providerId ??
+      Sessions.Routed()?.providerId,
+    loadCatalog: (job) => loadCatalog(job.serverId, job.directory),
+    generate: async (job, model, prompt) => {
+      const requestOpts: ServerRequestOptions = {
+        server: job.serverId,
+        timeout: SUMMARY_REQUEST_TIMEOUT_SEC,
       }
-      runSummaryTask(job)
-    }
-  }
+      if (job.directory) requestOpts.directory = job.directory
+      const res = await Server.RequestAsync<{ data?: { text?: string }; text?: string }>(
+        "POST",
+        "/api/experimental/generate/text",
+        {
+          model: { providerID: model.providerID, id: model.id },
+          prompt,
+        },
+        requestOpts,
+      )
+      if (disposed || !res.ok || !res.json) return null
+      if (typeof res.json.data?.text === "string") return res.json.data.text
+      if (typeof res.json.text === "string") return res.json.text
+      return null
+    },
+    onSummary: (job, text) => {
+      summaryCache.set(sessionCompositeKey(job.serverId, job.sessionId), {
+        text,
+        anchor: job.anchor,
+        updatedAt: Date.now(),
+      })
+      persistSummaryCache()
+      dataChanged.Fire()
+    },
+    spawn: (fn) => task.spawn(fn),
+  })
 
   function queueSummaryIfNeeded(
     serverId: string,
@@ -754,34 +659,11 @@ export default plugin.defineWindow((ctx) => {
     if (item.state !== "done" && item.state !== "interrupted") return
 
     const cache = getCache(serverId)
-    if (!cache.syncedMessages.has(item.id)) return
-    if (
-      cache.inflightMessages.has(item.id) ||
-      cache.messageTimers.has(item.id) ||
-      cache.pendingMessageRefresh.has(item.id)
-    ) {
-      return
-    }
-
     const messages = cache.messages.get(item.id)
     if (!messages || messages.length === 0) return
 
     const anchor = getSummaryAnchor(messages, item.finishedAt)
-    const existing = summaryCache.get(sessionCompositeKey(serverId, item.id))
-    if (existing && existing.anchor === anchor) return
-
-    const dedupKey = `${serverId}\n${item.id}\n${anchor}`
-    if (
-      inflightSummaries.has(dedupKey) ||
-      queuedSummaryKeys.has(dedupKey) ||
-      attemptedSummaries.has(dedupKey)
-    ) {
-      return
-    }
-
-    queuedSummaryKeys.add(dedupKey)
-    pendingSummaries.push({
-      dedupKey,
+    const enqueued = summaryQueue.enqueue({
       serverId,
       sessionId: item.id,
       directory,
@@ -792,7 +674,9 @@ export default plugin.defineWindow((ctx) => {
       state: item.state,
       preferredProviderID: item.providerId,
     })
-    drainSummaryQueue()
+    if (enqueued && lastPopoverSession) {
+      ensureTickTimer()
+    }
   }
 
   function maybeQueueSummaryForVisibleSubagent(serverId: string, sessionId: string): void {
@@ -856,17 +740,8 @@ export default plugin.defineWindow((ctx) => {
     if (lastPopoverSession?.serverId === serverId && lastPopoverSession?.sessionId === sessionId) {
       lastPopoverSession = undefined
     }
-    if (lastRenderedRoot?.serverId === serverId && lastRenderedRoot?.sessionId === sessionId) {
-      lastRenderedRoot = undefined
-    }
 
-    removePendingSummariesForSession(serverId, sessionId)
-    const attemptPrefix = `${serverId}\n${sessionId}\n`
-    for (const key of attemptedSummaries) {
-      if (key.startsWith(attemptPrefix)) {
-        attemptedSummaries.delete(key)
-      }
-    }
+    summaryQueue.removeSession(serverId, sessionId, { clearAttempted: true })
     if (summaryCache.delete(compositeKey)) {
       persistSummaryCache()
     }
@@ -1158,17 +1033,7 @@ export default plugin.defineWindow((ctx) => {
     tickTimer = setInterval(() => {
       if (disposed) return
       const now = Date.now()
-      const routed = Sessions.Routed()
-      const panelVisible =
-        routed != null && Layout.PanelState(PANEL_TAB_ID, routed.id) === "visible"
-      const popoverActive =
-        lastPopoverSession != null && now - lastPopoverSession.renderedAt < POPOVER_ACTIVE_WINDOW_MS
-
-      const target = popoverActive
-        ? { serverId: lastPopoverSession!.serverId, sessionId: lastPopoverSession!.sessionId }
-        : panelVisible && routed
-          ? { serverId: routed.serverId, sessionId: routed.id }
-          : undefined
+      const target = getActivePreviewRoot(now)
 
       if (!target) {
         if (tickTimer != null) {
@@ -1181,7 +1046,15 @@ export default plugin.defineWindow((ctx) => {
       const prefs = getPrefs()
       const items = getSubagentsForSession(target.serverId, target.sessionId, prefs, now)
       const running = items.filter((item) => item.state === "running")
-      if (running.length === 0) {
+      const popoverActive =
+        lastPopoverSession != null &&
+        lastPopoverSession.serverId === target.serverId &&
+        lastPopoverSession.sessionId === target.sessionId &&
+        now - lastPopoverSession.renderedAt < POPOVER_ACTIVE_WINDOW_MS
+      const keepAliveForPopoverSummaries =
+        popoverActive && (summaryQueue.pendingCount > 0 || summaryQueue.inflightCount > 0)
+
+      if (running.length === 0 && !keepAliveForPopoverSummaries) {
         if (tickTimer != null) {
           clearInterval(tickTimer)
           tickTimer = null
@@ -1192,7 +1065,7 @@ export default plugin.defineWindow((ctx) => {
       tickCount += 1
       uiChanged.Fire()
 
-      if (tickCount % 3 === 0) {
+      if (running.length > 0 && tickCount % 3 === 0) {
         const cache = getCache(target.serverId)
         for (const item of running) {
           const lastAt = cache.lastMessageFetchAt.get(item.id) ?? 0
@@ -1227,7 +1100,6 @@ export default plugin.defineWindow((ctx) => {
     ensureRootSynced(serverId, sessionId)
 
     const now = Date.now()
-    lastRenderedRoot = { serverId, sessionId }
     if (mode === "popover") {
       lastPopoverSession = { serverId, sessionId, renderedAt: now }
     }
@@ -1312,7 +1184,7 @@ export default plugin.defineWindow((ctx) => {
 
   prefsStore.Changed.Connect(() => {
     if (!getPrefs().summarizeFinished) {
-      clearPendingSummaries()
+      summaryQueue.clearPending()
     }
     dataChanged.Fire()
   })
@@ -1333,6 +1205,8 @@ export default plugin.defineWindow((ctx) => {
   })
 
   Sessions.RoutedChanged.Connect((session) => {
+    lastPopoverSession = undefined
+    summaryQueue.clearPending()
     if (session) {
       const cache = getCache(session.serverId)
       cache.syncedChildren.delete(session.id)
@@ -1360,6 +1234,7 @@ export default plugin.defineWindow((ctx) => {
         cache.active.add(session.id)
         cache.activeRevision += 1
       }
+      summaryQueue.removeSession(session.serverId, session.id)
     } else {
       if (wasActive) {
         cache.active.delete(session.id)
@@ -1548,7 +1423,7 @@ export default plugin.defineWindow((ctx) => {
         if (!sessionId) return
         cache.activeRevision += 1
         cache.active.add(sessionId)
-        removePendingSummariesForSession(serverId, sessionId)
+        summaryQueue.removeSession(serverId, sessionId)
         const existing = cache.sessions.get(sessionId)
         if (existing) {
           cache.sessions.set(sessionId, {
@@ -1611,6 +1486,7 @@ export default plugin.defineWindow((ctx) => {
         const statusType = asString(statusObj?.type)
         if (statusType === "busy" || statusType === "retry") {
           cache.active.add(sessionId)
+          summaryQueue.removeSession(serverId, sessionId)
         } else if (statusType === "idle") {
           cache.active.delete(sessionId)
           if (cache.knownSubagentIds.has(sessionId)) {
@@ -1663,12 +1539,7 @@ export default plugin.defineWindow((ctx) => {
       clearInterval(tickTimer)
       tickTimer = null
     }
-    clearPendingSummaries()
-    inflightSummaries.clear()
-    for (const handle of activeSummaryTasks) {
-      handle.cancel()
-    }
-    activeSummaryTasks.clear()
+    summaryQueue.dispose()
     catalogInflight.clear()
     for (const cache of caches.values()) {
       for (const timerId of cache.messageTimers.values()) clearTimeout(timerId)
@@ -1749,10 +1620,12 @@ export default plugin.defineWindow((ctx) => {
         sessionId: props.sessionId,
         mode: "popover",
         onPinPanel: () => {
+          lastPopoverSession = undefined
           Layout.OpenPanel(PANEL_TAB_ID, { sessionId: props.sessionId })
           Popover.Close()
         },
         onOpenSession: (childId) => {
+          lastPopoverSession = undefined
           Tabs.Open({ server: serverId, sessionId: childId, focus: true })
           Popover.Close()
         },

@@ -461,3 +461,286 @@ export function pruneSummaryCache(
   }
   return pruned
 }
+
+export interface ActivePreviewSurfaceInput {
+  readonly routed?: { readonly serverId: string; readonly sessionId: string } | null
+  readonly panelVisible: boolean
+  readonly lastPopover?: {
+    readonly serverId: string
+    readonly sessionId: string
+    readonly renderedAt: number
+  } | null
+  readonly now: number
+  readonly popoverActiveWindowMs: number
+}
+
+export function resolveActivePreviewRoot(
+  input: ActivePreviewSurfaceInput,
+): { readonly serverId: string; readonly sessionId: string } | undefined {
+  const { routed, panelVisible, lastPopover, now, popoverActiveWindowMs } = input
+  if (!routed) return undefined
+  if (panelVisible) {
+    return { serverId: routed.serverId, sessionId: routed.sessionId }
+  }
+  if (
+    lastPopover &&
+    lastPopover.serverId === routed.serverId &&
+    lastPopover.sessionId === routed.sessionId &&
+    now - lastPopover.renderedAt < popoverActiveWindowMs
+  ) {
+    return { serverId: routed.serverId, sessionId: routed.sessionId }
+  }
+  return undefined
+}
+
+export interface SummaryQueueJob {
+  readonly serverId: string
+  readonly sessionId: string
+  readonly directory?: string
+  readonly anchor: string
+  readonly finishedAt?: number
+  readonly title?: string
+  readonly agent?: string
+  readonly state: "done" | "interrupted"
+  readonly preferredProviderID?: string
+}
+
+export interface SummaryQueueTaskHandle {
+  cancel(): void
+}
+
+export interface SummaryQueueOptions {
+  readonly maxConcurrent?: number
+  readonly maxAttempted?: number
+  readonly isEligible: (job: SummaryQueueJob) => boolean
+  readonly hasCachedSummary: (job: SummaryQueueJob) => boolean
+  readonly getMessages: (job: SummaryQueueJob) => readonly SubagentMessageInfo[] | undefined
+  readonly getPreferredProviderId?: (job: SummaryQueueJob) => string | undefined
+  readonly loadCatalog: (job: SummaryQueueJob) => Promise<readonly SummaryCatalogModel[]>
+  readonly generate: (
+    job: SummaryQueueJob,
+    model: SummaryModelRef,
+    prompt: string,
+  ) => Promise<string | null | undefined>
+  readonly onSummary: (job: SummaryQueueJob, text: string) => void
+  readonly spawn?: (fn: () => Promise<void>) => SummaryQueueTaskHandle
+}
+
+export interface SummaryQueue {
+  enqueue(job: SummaryQueueJob): boolean
+  drain(): void
+  clearPending(): void
+  removeSession(
+    serverId: string,
+    sessionId: string,
+    options?: { readonly clearAttempted?: boolean },
+  ): void
+  dispose(): void
+  readonly pendingCount: number
+  readonly inflightCount: number
+}
+
+interface QueuedSummaryEntry {
+  readonly dedupKey: string
+  readonly job: SummaryQueueJob
+}
+
+const DEFAULT_MAX_CONCURRENT_SUMMARIES = 2
+const DEFAULT_MAX_ATTEMPTED_SUMMARIES = 500
+
+function summaryDedupKey(job: Pick<SummaryQueueJob, "serverId" | "sessionId" | "anchor">): string {
+  return `${job.serverId}\n${job.sessionId}\n${job.anchor}`
+}
+
+export function createSummaryQueue(options: SummaryQueueOptions): SummaryQueue {
+  const maxConcurrent = Math.max(1, Math.floor(options.maxConcurrent ?? DEFAULT_MAX_CONCURRENT_SUMMARIES))
+  const maxAttempted = Math.max(1, Math.floor(options.maxAttempted ?? DEFAULT_MAX_ATTEMPTED_SUMMARIES))
+
+  const inflight = new Set<string>()
+  const attempted = new Set<string>()
+  const queued = new Set<string>()
+  const pending: QueuedSummaryEntry[] = []
+  const activeHandles = new Set<SummaryQueueTaskHandle>()
+
+  let disposed = false
+
+  function recordAttempted(dedupKey: string): void {
+    if (attempted.has(dedupKey)) return
+    if (attempted.size >= maxAttempted) {
+      const oldest = attempted.values().next().value
+      if (oldest !== undefined) {
+        attempted.delete(oldest)
+      }
+    }
+    attempted.add(dedupKey)
+  }
+
+  function clearPending(): void {
+    pending.length = 0
+    queued.clear()
+  }
+
+  function removeSession(
+    serverId: string,
+    sessionId: string,
+    opts?: { readonly clearAttempted?: boolean },
+  ): void {
+    const prefix = `${serverId}\n${sessionId}\n`
+    for (let i = pending.length - 1; i >= 0; i -= 1) {
+      if (pending[i].dedupKey.startsWith(prefix)) {
+        queued.delete(pending[i].dedupKey)
+        pending.splice(i, 1)
+      }
+    }
+    if (opts?.clearAttempted) {
+      for (const key of attempted) {
+        if (key.startsWith(prefix)) {
+          attempted.delete(key)
+        }
+      }
+    }
+  }
+
+  function runJob(dedupKey: string, job: SummaryQueueJob): void {
+    inflight.add(dedupKey)
+    let handle: SummaryQueueTaskHandle | undefined
+    let finished = false
+
+    const execute = async (): Promise<void> => {
+      let markAttempted = false
+      try {
+        if (disposed || !options.isEligible(job) || options.hasCachedSummary(job)) {
+          return
+        }
+
+        const messages = options.getMessages(job)
+        if (!messages || messages.length === 0) {
+          return
+        }
+
+        const prompt = buildFinishedSummaryPrompt({
+          title: job.title,
+          agent: job.agent,
+          state: job.state,
+          messages,
+        })
+        if (!prompt) {
+          markAttempted = true
+          return
+        }
+
+        const catalog = await options.loadCatalog(job)
+
+        // Revalidate eligibility immediately after awaiting catalog load and before generating.
+        if (disposed || !options.isEligible(job) || options.hasCachedSummary(job)) {
+          return
+        }
+
+        const preferredProviderID =
+          options.getPreferredProviderId?.(job) ?? job.preferredProviderID
+        const target = pickFastSummaryModel(catalog, preferredProviderID)
+        if (!target) {
+          markAttempted = true
+          return
+        }
+
+        const rawText = await options.generate(job, target, prompt)
+        if (disposed) {
+          return
+        }
+
+        const parsed = typeof rawText === "string" ? parseFinishedSummary(rawText) : null
+        if (!parsed) {
+          markAttempted = true
+          return
+        }
+
+        // Revalidate eligibility immediately before persisting/saving the generated summary.
+        if (disposed || !options.isEligible(job) || options.hasCachedSummary(job)) {
+          return
+        }
+
+        markAttempted = true
+        options.onSummary(job, parsed)
+      } catch {
+        // Fail silently back to deterministic fallback; mark attempted to prevent retry loops.
+        markAttempted = true
+      } finally {
+        finished = true
+        if (markAttempted) {
+          recordAttempted(dedupKey)
+        }
+        inflight.delete(dedupKey)
+        if (handle) {
+          activeHandles.delete(handle)
+        }
+        if (!disposed) {
+          drain()
+        }
+      }
+    }
+
+    if (options.spawn) {
+      handle = options.spawn(execute)
+      if (!finished) {
+        activeHandles.add(handle)
+      }
+    } else {
+      void execute()
+    }
+  }
+
+  function drain(): void {
+    if (disposed) return
+    while (inflight.size < maxConcurrent && pending.length > 0) {
+      const next = pending.shift()!
+      queued.delete(next.dedupKey)
+      if (inflight.has(next.dedupKey) || attempted.has(next.dedupKey)) {
+        continue
+      }
+      if (options.hasCachedSummary(next.job) || !options.isEligible(next.job)) {
+        continue
+      }
+      runJob(next.dedupKey, next.job)
+    }
+  }
+
+  function enqueue(job: SummaryQueueJob): boolean {
+    if (disposed) return false
+    if (options.hasCachedSummary(job) || !options.isEligible(job)) {
+      return false
+    }
+    const dedupKey = summaryDedupKey(job)
+    if (inflight.has(dedupKey) || queued.has(dedupKey) || attempted.has(dedupKey)) {
+      return false
+    }
+    queued.add(dedupKey)
+    pending.push({ dedupKey, job })
+    drain()
+    return true
+  }
+
+  function dispose(): void {
+    disposed = true
+    clearPending()
+    inflight.clear()
+    for (const handle of activeHandles) {
+      handle.cancel()
+    }
+    activeHandles.clear()
+  }
+
+  return {
+    enqueue,
+    drain,
+    clearPending,
+    removeSession,
+    dispose,
+    get pendingCount() {
+      return pending.length
+    },
+    get inflightCount() {
+      return inflight.size
+    },
+  }
+}

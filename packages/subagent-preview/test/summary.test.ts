@@ -2,12 +2,16 @@ import { describe, expect, test } from "bun:test"
 import type { SubagentMessageInfo } from "../src/subagents"
 import {
   buildFinishedSummaryPrompt,
+  createSummaryQueue,
   getSummaryAnchor,
   parseFinishedSummary,
   pickFastSummaryModel,
   pruneSummaryCache,
+  resolveActivePreviewRoot,
   type CachedSummaryEntry,
   type SummaryCatalogModel,
+  type SummaryModelRef,
+  type SummaryQueueJob,
 } from "../src/summary"
 
 describe("pickFastSummaryModel", () => {
@@ -420,5 +424,384 @@ describe("pruneSummaryCache", () => {
 
     expect(pruneSummaryCache(input, 0)).toEqual({})
     expect(pruneSummaryCache(input, -3)).toEqual({})
+  })
+})
+
+describe("resolveActivePreviewRoot", () => {
+  const routed = { serverId: "local", sessionId: "root_1" }
+
+  test("returns routed session when side panel is visible", () => {
+    expect(
+      resolveActivePreviewRoot({
+        routed,
+        panelVisible: true,
+        lastPopover: null,
+        now: 10_000,
+        popoverActiveWindowMs: 2_500,
+      }),
+    ).toEqual(routed)
+  })
+
+  test("returns routed session only when popover belongs to routed session and is fresh", () => {
+    expect(
+      resolveActivePreviewRoot({
+        routed,
+        panelVisible: false,
+        lastPopover: { serverId: "local", sessionId: "root_1", renderedAt: 9_000 },
+        now: 10_000,
+        popoverActiveWindowMs: 2_500,
+      }),
+    ).toEqual(routed)
+
+    // Popover expired (closed)
+    expect(
+      resolveActivePreviewRoot({
+        routed,
+        panelVisible: false,
+        lastPopover: { serverId: "local", sessionId: "root_1", renderedAt: 7_000 },
+        now: 10_000,
+        popoverActiveWindowMs: 2_500,
+      }),
+    ).toBeUndefined()
+
+    // Switched to another routed session while old popover timestamp is still recent
+    expect(
+      resolveActivePreviewRoot({
+        routed: { serverId: "local", sessionId: "root_2" },
+        panelVisible: false,
+        lastPopover: { serverId: "local", sessionId: "root_1", renderedAt: 9_800 },
+        now: 10_000,
+        popoverActiveWindowMs: 2_500,
+      }),
+    ).toBeUndefined()
+
+    // No routed session (e.g. navigated away to settings)
+    expect(
+      resolveActivePreviewRoot({
+        routed: null,
+        panelVisible: true,
+        lastPopover: { serverId: "local", sessionId: "root_1", renderedAt: 9_800 },
+        now: 10_000,
+        popoverActiveWindowMs: 2_500,
+      }),
+    ).toBeUndefined()
+  })
+})
+
+function createDeferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+async function flushMicrotasks(turns = 6): Promise<void> {
+  for (let i = 0; i < turns; i += 1) {
+    await Promise.resolve()
+  }
+}
+
+describe("createSummaryQueue", () => {
+  const fastCatalog: SummaryCatalogModel[] = [
+    { providerID: "google", id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", enabled: true, status: "active" },
+  ]
+
+  function makeMessages(id: string, text: string): SubagentMessageInfo[] {
+    return [
+      {
+        id,
+        type: "assistant",
+        content: [{ type: "text", text }],
+      },
+    ]
+  }
+
+  function makeJob(sessionId: string, messages: readonly SubagentMessageInfo[]): SummaryQueueJob {
+    return {
+      serverId: "local",
+      sessionId,
+      anchor: getSummaryAnchor(messages, 1_000),
+      finishedAt: 1_000,
+      title: `Task ${sessionId}`,
+      agent: "explore",
+      state: "done",
+    }
+  }
+
+  test("aborts before calling generate when subagent resumes during loadCatalog", async () => {
+    const msgs = makeMessages("msg_1", "Audited auth routes and fixed cookie SameSite flag.")
+    const job = makeJob("ses_1", msgs)
+    const catalogDeferred = createDeferred<SummaryCatalogModel[]>()
+
+    let running = false
+    let generateCalls = 0
+    const saved: Array<{ sessionId: string; text: string }> = []
+
+    const queue = createSummaryQueue({
+      maxConcurrent: 2,
+      isEligible: () => !running,
+      hasCachedSummary: () => false,
+      getMessages: () => msgs,
+      loadCatalog: () => catalogDeferred.promise,
+      generate: async () => {
+        generateCalls += 1
+        return "Audited auth routes."
+      },
+      onSummary: (j, text) => saved.push({ sessionId: j.sessionId, text }),
+    })
+
+    expect(queue.enqueue(job)).toBe(true)
+    expect(queue.inflightCount).toBe(1)
+
+    // Subagent resumes while catalog request is still in flight
+    running = true
+    catalogDeferred.resolve(fastCatalog)
+    await flushMicrotasks()
+
+    expect(generateCalls).toBe(0)
+    expect(saved).toEqual([])
+    expect(queue.inflightCount).toBe(0)
+    expect(queue.pendingCount).toBe(0)
+
+    // After finishing again with a new anchor, it can be summarized cleanly
+    running = false
+    const resumedMsgs = [
+      ...msgs,
+      ...makeMessages("msg_2", "Verified follow-up CSRF checks pass across all routes."),
+    ]
+    const nextJob = makeJob("ses_1", resumedMsgs)
+    expect(queue.enqueue(nextJob)).toBe(true)
+    await flushMicrotasks()
+
+    expect(generateCalls).toBe(1)
+    expect(saved).toEqual([{ sessionId: "ses_1", text: "Audited auth routes." }])
+  })
+
+  test("does not persist summary if anchor changes or subagent resumes while generate is in flight", async () => {
+    const msgs = makeMessages("msg_1", "Initial finished output.")
+    const job = makeJob("ses_1", msgs)
+    const generateDeferred = createDeferred<string>()
+
+    let currentAnchor = job.anchor
+    const saved: Array<{ sessionId: string; text: string }> = []
+
+    const queue = createSummaryQueue({
+      maxConcurrent: 2,
+      isEligible: (j) => j.anchor === currentAnchor,
+      hasCachedSummary: () => false,
+      getMessages: () => msgs,
+      loadCatalog: async () => fastCatalog,
+      generate: () => generateDeferred.promise,
+      onSummary: (j, text) => saved.push({ sessionId: j.sessionId, text }),
+    })
+
+    expect(queue.enqueue(job)).toBe(true)
+    await flushMicrotasks()
+
+    // Anchor advances while generate is in flight
+    currentAnchor = "id:msg_2:changed"
+    generateDeferred.resolve("Stale summary for msg_1.")
+    await flushMicrotasks()
+
+    expect(saved).toEqual([])
+    expect(queue.inflightCount).toBe(0)
+  })
+
+  test("drops queued jobs without generating when preview closes and allows re-enqueue on reopen", async () => {
+    let previewOpen = true
+    const messagesById = new Map<string, SubagentMessageInfo[]>()
+    const catalogDeferreds = new Map<string, ReturnType<typeof createDeferred<SummaryCatalogModel[]>>>()
+    const loadCatalogCalls: string[] = []
+    const generateCalls: string[] = []
+    const saved = new Map<string, string>()
+
+    const queue = createSummaryQueue({
+      maxConcurrent: 2,
+      isEligible: () => previewOpen,
+      hasCachedSummary: (j) => saved.has(j.sessionId),
+      getMessages: (j) => messagesById.get(j.sessionId),
+      loadCatalog: (j) => {
+        loadCatalogCalls.push(j.sessionId)
+        const d = catalogDeferreds.get(j.sessionId)
+        return d ? d.promise : Promise.resolve(fastCatalog)
+      },
+      generate: async (j) => {
+        generateCalls.push(j.sessionId)
+        return `Summary for ${j.sessionId}.`
+      },
+      onSummary: (j, text) => {
+        saved.set(j.sessionId, text)
+      },
+    })
+
+    const jobs: SummaryQueueJob[] = []
+    for (let i = 1; i <= 5; i += 1) {
+      const id = `ses_${i}`
+      const msgs = makeMessages(`msg_${i}`, `Completed work item ${i}.`)
+      messagesById.set(id, msgs)
+      if (i <= 2) {
+        catalogDeferreds.set(id, createDeferred<SummaryCatalogModel[]>())
+      }
+      const job = makeJob(id, msgs)
+      jobs.push(job)
+      expect(queue.enqueue(job)).toBe(true)
+    }
+
+    expect(queue.inflightCount).toBe(2)
+    expect(queue.pendingCount).toBe(3)
+    expect(loadCatalogCalls).toEqual(["ses_1", "ses_2"])
+
+    // Close preview while 2 are awaiting catalog and 3 are queued
+    previewOpen = false
+    catalogDeferreds.get("ses_1")!.resolve(fastCatalog)
+    catalogDeferreds.get("ses_2")!.resolve(fastCatalog)
+    await flushMicrotasks()
+
+    // Neither the 2 inflight jobs nor the 3 queued jobs should have called generate or loaded catalog
+    expect(loadCatalogCalls).toEqual(["ses_1", "ses_2"])
+    expect(generateCalls).toEqual([])
+    expect(saved.size).toBe(0)
+    expect(queue.inflightCount).toBe(0)
+    expect(queue.pendingCount).toBe(0)
+
+    // Reopening preview lets all 5 jobs run cleanly (closing did not poison attempted state)
+    previewOpen = true
+    catalogDeferreds.clear()
+    for (const job of jobs) {
+      expect(queue.enqueue(job)).toBe(true)
+    }
+    await flushMicrotasks(12)
+
+    expect(generateCalls).toEqual(["ses_1", "ses_2", "ses_3", "ses_4", "ses_5"])
+    expect(saved.size).toBe(5)
+  })
+
+  test("enforces maxConcurrent = 2, drains FIFO, deduplicates, and does not retry failed or empty attempts", async () => {
+    const messagesById = new Map<string, SubagentMessageInfo[]>()
+    const generateDeferreds = new Map<string, ReturnType<typeof createDeferred<string>>>()
+    const startedOrder: string[] = []
+    const saved = new Map<string, { text: string; anchor: string }>()
+    let activeGenerates = 0
+    let maxObservedConcurrent = 0
+
+    const queue = createSummaryQueue({
+      maxConcurrent: 2,
+      isEligible: () => true,
+      hasCachedSummary: (j) => saved.get(j.sessionId)?.anchor === j.anchor,
+      getMessages: (j) => messagesById.get(j.sessionId),
+      loadCatalog: async () => fastCatalog,
+      generate: async (j, _model: SummaryModelRef) => {
+        startedOrder.push(j.sessionId)
+        activeGenerates += 1
+        maxObservedConcurrent = Math.max(maxObservedConcurrent, activeGenerates)
+        try {
+          const d = generateDeferreds.get(j.sessionId)
+          if (!d) return `Done ${j.sessionId}.`
+          return await d.promise
+        } finally {
+          activeGenerates -= 1
+        }
+      },
+      onSummary: (j, text) => {
+        saved.set(j.sessionId, { text, anchor: j.anchor })
+      },
+    })
+
+    const jobs: SummaryQueueJob[] = []
+    for (let i = 1; i <= 4; i += 1) {
+      const id = `ses_${i}`
+      const msgs = makeMessages(`msg_${i}`, `Output for ${id}.`)
+      messagesById.set(id, msgs)
+      generateDeferreds.set(id, createDeferred<string>())
+      const job = makeJob(id, msgs)
+      jobs.push(job)
+      expect(queue.enqueue(job)).toBe(true)
+    }
+
+    // Duplicate enqueue while inflight or queued is rejected
+    expect(queue.enqueue(jobs[0])).toBe(false)
+    expect(queue.enqueue(jobs[2])).toBe(false)
+
+    await flushMicrotasks()
+    expect(maxObservedConcurrent).toBe(2)
+    expect(startedOrder).toEqual(["ses_1", "ses_2"])
+    expect(queue.inflightCount).toBe(2)
+    expect(queue.pendingCount).toBe(2)
+
+    // Complete ses_1 with valid summary, ses_2 with error, ses_3 with empty string, ses_4 with valid summary
+    generateDeferreds.get("ses_1")!.resolve("Finished first task.")
+    await flushMicrotasks()
+    expect(startedOrder).toEqual(["ses_1", "ses_2", "ses_3"])
+    expect(maxObservedConcurrent).toBe(2)
+
+    generateDeferreds.get("ses_2")!.reject(new Error("503 upstream failure"))
+    await flushMicrotasks()
+    expect(startedOrder).toEqual(["ses_1", "ses_2", "ses_3", "ses_4"])
+
+    generateDeferreds.get("ses_3")!.resolve("   ")
+    generateDeferreds.get("ses_4")!.resolve("Finished fourth task.")
+    await flushMicrotasks()
+
+    expect(queue.inflightCount).toBe(0)
+    expect(queue.pendingCount).toBe(0)
+    expect(saved.get("ses_1")?.text).toBe("Finished first task.")
+    expect(saved.has("ses_2")).toBe(false)
+    expect(saved.has("ses_3")).toBe(false)
+    expect(saved.get("ses_4")?.text).toBe("Finished fourth task.")
+
+    // Re-enqueuing failed (ses_2), empty (ses_3), or already-cached (ses_1) anchors must not retry
+    expect(queue.enqueue(jobs[0])).toBe(false)
+    expect(queue.enqueue(jobs[1])).toBe(false)
+    expect(queue.enqueue(jobs[2])).toBe(false)
+
+    // Clearing attempted state on session eviction allows a fresh enqueue if recreated
+    queue.removeSession("local", "ses_2", { clearAttempted: true })
+    generateDeferreds.delete("ses_2")
+    expect(queue.enqueue(jobs[1])).toBe(true)
+    await flushMicrotasks()
+    expect(saved.get("ses_2")?.text).toBe("Done ses_2.")
+  })
+
+  test("cancels active handles and drops pending jobs on dispose", async () => {
+    const msgs1 = makeMessages("msg_1", "Work 1.")
+    const msgs2 = makeMessages("msg_2", "Work 2.")
+    const d1 = createDeferred<SummaryCatalogModel[]>()
+    let cancelled = 0
+
+    const queue = createSummaryQueue({
+      maxConcurrent: 1,
+      isEligible: () => true,
+      hasCachedSummary: () => false,
+      getMessages: (j) => (j.sessionId === "ses_1" ? msgs1 : msgs2),
+      loadCatalog: () => d1.promise,
+      generate: async () => "Summary.",
+      onSummary: () => {},
+      spawn: (fn) => {
+        void fn()
+        return {
+          cancel: () => {
+            cancelled += 1
+          },
+        }
+      },
+    })
+
+    expect(queue.enqueue(makeJob("ses_1", msgs1))).toBe(true)
+    expect(queue.enqueue(makeJob("ses_2", msgs2))).toBe(true)
+    expect(queue.inflightCount).toBe(1)
+    expect(queue.pendingCount).toBe(1)
+
+    queue.dispose()
+    expect(cancelled).toBe(1)
+    expect(queue.inflightCount).toBe(0)
+    expect(queue.pendingCount).toBe(0)
+    expect(queue.enqueue(makeJob("ses_2", msgs2))).toBe(false)
+
+    d1.resolve(fastCatalog)
+    await flushMicrotasks()
+    expect(queue.inflightCount).toBe(0)
   })
 })

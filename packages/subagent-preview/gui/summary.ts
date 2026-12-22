@@ -513,6 +513,8 @@ export interface SummaryQueueOptions {
   readonly maxConcurrent?: number
   readonly maxAttempted?: number
   readonly isEligible: (job: SummaryQueueJob) => boolean
+  readonly canPersist?: (job: SummaryQueueJob) => boolean
+  readonly confirmVisible?: (job: SummaryQueueJob) => Promise<boolean>
   readonly hasCachedSummary: (job: SummaryQueueJob) => boolean
   readonly getMessages: (job: SummaryQueueJob) => readonly SubagentMessageInfo[] | undefined
   readonly getPreferredProviderId?: (job: SummaryQueueJob) => string | undefined
@@ -613,6 +615,18 @@ export function createSummaryQueue(options: SummaryQueueOptions): SummaryQueue {
           return
         }
 
+        if (options.confirmVisible) {
+          const visibleAtStart = await options.confirmVisible(job)
+          if (
+            disposed ||
+            !visibleAtStart ||
+            !options.isEligible(job) ||
+            options.hasCachedSummary(job)
+          ) {
+            return
+          }
+        }
+
         const messages = options.getMessages(job)
         if (!messages || messages.length === 0) {
           return
@@ -631,9 +645,20 @@ export function createSummaryQueue(options: SummaryQueueOptions): SummaryQueue {
 
         const catalog = await options.loadCatalog(job)
 
-        // Revalidate eligibility immediately after awaiting catalog load and before generating.
+        // Revalidate eligibility and live surface visibility after catalog load and before generating.
         if (disposed || !options.isEligible(job) || options.hasCachedSummary(job)) {
           return
+        }
+        if (options.confirmVisible) {
+          const visibleBeforeGenerate = await options.confirmVisible(job)
+          if (
+            disposed ||
+            !visibleBeforeGenerate ||
+            !options.isEligible(job) ||
+            options.hasCachedSummary(job)
+          ) {
+            return
+          }
         }
 
         const preferredProviderID =
@@ -649,14 +674,16 @@ export function createSummaryQueue(options: SummaryQueueOptions): SummaryQueue {
           return
         }
 
-        const parsed = typeof rawText === "string" ? parseFinishedSummary(rawText) : null
-        if (!parsed) {
-          markAttempted = true
+        // Validate session state and anchor independently of surface visibility so already-generated
+        // summaries are cached and recorded even if the user closed the preview mid-request.
+        const canSave = options.canPersist ? options.canPersist(job) : options.isEligible(job)
+        if (!canSave || options.hasCachedSummary(job)) {
           return
         }
 
-        // Revalidate eligibility immediately before persisting/saving the generated summary.
-        if (disposed || !options.isEligible(job) || options.hasCachedSummary(job)) {
+        const parsed = typeof rawText === "string" ? parseFinishedSummary(rawText) : null
+        if (!parsed) {
+          markAttempted = true
           return
         }
 

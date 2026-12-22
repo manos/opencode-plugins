@@ -804,4 +804,181 @@ describe("createSummaryQueue", () => {
     await flushMicrotasks()
     expect(queue.inflightCount).toBe(0)
   })
+
+  test("confirmVisible returning false aborts dismissed popover jobs before generate and clears queue", async () => {
+    const messagesById = new Map<string, SubagentMessageInfo[]>()
+    const catalogDeferred = createDeferred<SummaryCatalogModel[]>()
+    let popoverMounted = true
+    let staleWindowStillActive = true
+    const confirmDeferred = createDeferred<boolean>()
+    let useDeferredConfirm = false
+    const loadCatalogCalls: string[] = []
+    const generateCalls: string[] = []
+    const saved = new Map<string, string>()
+
+    const queue = createSummaryQueue({
+      maxConcurrent: 1,
+      isEligible: () => staleWindowStillActive,
+      canPersist: () => true,
+      confirmVisible: async () => {
+        if (useDeferredConfirm) return confirmDeferred.promise
+        if (!popoverMounted) {
+          staleWindowStillActive = false
+          queue.clearPending()
+          return false
+        }
+        return true
+      },
+      hasCachedSummary: (j) => saved.has(j.sessionId),
+      getMessages: (j) => messagesById.get(j.sessionId),
+      loadCatalog: (j) => {
+        loadCatalogCalls.push(j.sessionId)
+        return j.sessionId === "ses_1" ? catalogDeferred.promise : Promise.resolve(fastCatalog)
+      },
+      generate: async (j) => {
+        generateCalls.push(j.sessionId)
+        return `Summary for ${j.sessionId}.`
+      },
+      onSummary: (j, text) => {
+        saved.set(j.sessionId, text)
+      },
+    })
+
+    const msgs1 = makeMessages("msg_1", "Completed audit 1.")
+    const msgs2 = makeMessages("msg_2", "Completed audit 2.")
+    messagesById.set("ses_1", msgs1)
+    messagesById.set("ses_2", msgs2)
+    const job1 = makeJob("ses_1", msgs1)
+    const job2 = makeJob("ses_2", msgs2)
+
+    expect(queue.enqueue(job1)).toBe(true)
+    expect(queue.enqueue(job2)).toBe(true)
+    await flushMicrotasks()
+    expect(loadCatalogCalls).toEqual(["ses_1"])
+
+    // User clicks outside to dismiss popover while ses_1 is awaiting loadCatalog
+    // Even though staleWindowStillActive is still true, confirmVisible detects unmount
+    popoverMounted = false
+    catalogDeferred.resolve(fastCatalog)
+    await flushMicrotasks()
+
+    expect(generateCalls).toEqual([])
+    expect(loadCatalogCalls).toEqual(["ses_1"])
+    expect(saved.size).toBe(0)
+    expect(queue.inflightCount).toBe(0)
+    expect(queue.pendingCount).toBe(0)
+
+    // Also verify dequeue-time confirmVisible returning false blocks loadCatalog and generate
+    staleWindowStillActive = true
+    useDeferredConfirm = true
+    expect(queue.enqueue(job2)).toBe(true)
+    await flushMicrotasks()
+    confirmDeferred.resolve(false)
+    await flushMicrotasks()
+
+    expect(loadCatalogCalls).toEqual(["ses_1"])
+    expect(generateCalls).toEqual([])
+    expect(saved.size).toBe(0)
+
+    // Reopening the popover allows both jobs to run cleanly
+    useDeferredConfirm = false
+    popoverMounted = true
+    staleWindowStillActive = true
+    expect(queue.enqueue(job1)).toBe(true)
+    expect(queue.enqueue(job2)).toBe(true)
+    await flushMicrotasks(12)
+
+    expect(generateCalls).toEqual(["ses_1", "ses_2"])
+    expect(saved.get("ses_1")).toBe("Summary for ses_1.")
+    expect(saved.get("ses_2")).toBe("Summary for ses_2.")
+  })
+
+  test("persists completed generation even if preview closes mid-request so reopening does not repeat paid call", async () => {
+    const msgs1 = makeMessages("msg_1", "Refactored session cache.")
+    const msgs2 = makeMessages("msg_2", "Checked migrations.")
+    const job1 = makeJob("ses_1", msgs1)
+    const job2 = makeJob("ses_2", msgs2)
+    const gen1 = createDeferred<string>()
+    const gen2 = createDeferred<string>()
+
+    let previewOpen = true
+    let running = false
+    let currentAnchor1 = job1.anchor
+    let generateCalls1 = 0
+    let generateCalls2 = 0
+    const saved = new Map<string, { text: string; anchor: string }>()
+
+    const queue = createSummaryQueue({
+      maxConcurrent: 2,
+      isEligible: (j) =>
+        previewOpen && !running && (j.sessionId !== "ses_1" || j.anchor === currentAnchor1),
+      canPersist: (j) =>
+        !running && (j.sessionId !== "ses_1" || j.anchor === currentAnchor1),
+      hasCachedSummary: (j) => saved.get(j.sessionId)?.anchor === j.anchor,
+      getMessages: (j) => (j.sessionId === "ses_1" ? msgs1 : msgs2),
+      loadCatalog: async () => fastCatalog,
+      generate: (j) => {
+        if (j.sessionId === "ses_1") {
+          generateCalls1 += 1
+          return gen1.promise
+        }
+        generateCalls2 += 1
+        return gen2.promise
+      },
+      onSummary: (j, text) => {
+        saved.set(j.sessionId, { text, anchor: j.anchor })
+      },
+    })
+
+    expect(queue.enqueue(job1)).toBe(true)
+    expect(queue.enqueue(job2)).toBe(true)
+    await flushMicrotasks()
+    expect(generateCalls1).toBe(1)
+    expect(generateCalls2).toBe(1)
+
+    // Preview closes while both generate calls are already in flight
+    previewOpen = false
+    gen1.resolve("Refactored session cache cleanly.")
+    gen2.resolve("   ")
+    await flushMicrotasks()
+
+    // Valid summary for ses_1 must be cached despite preview closing mid-request
+    expect(saved.get("ses_1")).toEqual({
+      text: "Refactored session cache cleanly.",
+      anchor: job1.anchor,
+    })
+    // Empty output for ses_2 was not saved, and must be marked attempted
+    expect(saved.has("ses_2")).toBe(false)
+
+    // Reopening the preview must NOT trigger another paid generate for ses_1 or ses_2
+    previewOpen = true
+    expect(queue.enqueue(job1)).toBe(false)
+    expect(queue.enqueue(job2)).toBe(false)
+    expect(generateCalls1).toBe(1)
+    expect(generateCalls2).toBe(1)
+
+    // Meanwhile, if subagent resumes or anchor changes during generate, persistence is still rejected
+    const msgs3 = makeMessages("msg_3", "Initial pass.")
+    const job3 = makeJob("ses_3", msgs3)
+    const gen3 = createDeferred<string>()
+    let running3 = false
+    const saved3: string[] = []
+    const queue3 = createSummaryQueue({
+      maxConcurrent: 1,
+      isEligible: () => !running3,
+      canPersist: () => !running3,
+      hasCachedSummary: () => false,
+      getMessages: () => msgs3,
+      loadCatalog: async () => fastCatalog,
+      generate: () => gen3.promise,
+      onSummary: (_j, text) => saved3.push(text),
+    })
+
+    expect(queue3.enqueue(job3)).toBe(true)
+    await flushMicrotasks()
+    running3 = true
+    gen3.resolve("Stale summary after resume.")
+    await flushMicrotasks()
+    expect(saved3).toEqual([])
+  })
 })

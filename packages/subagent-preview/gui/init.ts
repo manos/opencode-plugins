@@ -67,6 +67,7 @@ const MESSAGE_FETCH_LIMIT = 40
 const CHILD_FETCH_LIMIT = 100
 const MESSAGE_POLL_FALLBACK_MS = 3_000
 const POPOVER_ACTIVE_WINDOW_MS = 2_500
+const POPOVER_PROBE_TIMEOUT_MS = 90
 const MAX_CONCURRENT_SUMMARIES = 2
 const MAX_STORED_SUMMARIES = 100
 const MAX_ATTEMPTED_SUMMARIES = 500
@@ -238,11 +239,36 @@ export default plugin.defineWindow((ctx) => {
   const catalogInflight = new Map<string, Promise<SummaryCatalogModel[]>>()
   const visibleByRoot = new Map<string, Set<string>>()
 
+  interface PopoverLivenessProbe {
+    readonly serverId: string
+    readonly sessionId: string
+    readonly targetUiVer: number
+    readonly timer: number
+    readonly resolve: (alive: boolean) => void
+    readonly promise: Promise<boolean>
+  }
+
   let disposed = false
   let writingSummariesStore = false
-  let lastPopoverSession: { serverId: string; sessionId: string; renderedAt: number } | undefined
+  let lastPopoverSession:
+    | { serverId: string; sessionId: string; renderedAt: number; uiVer: number }
+    | undefined
+  let popoverProbe: PopoverLivenessProbe | undefined
   let tickTimer: number | null = null
   let tickCount = 0
+
+  function settlePopoverProbe(alive: boolean): void {
+    const active = popoverProbe
+    if (!active) return
+    popoverProbe = undefined
+    clearTimeout(active.timer)
+    active.resolve(alive)
+  }
+
+  function clearPopoverState(): void {
+    lastPopoverSession = undefined
+    settlePopoverProbe(false)
+  }
 
   function reloadSummaryCacheFromStore(): void {
     summaryCache.clear()
@@ -492,11 +518,8 @@ export default plugin.defineWindow((ctx) => {
     return visibleIds?.has(sessionId) ? activeRoot.sessionId : undefined
   }
 
-  function isSummaryJobEligible(job: SummaryQueueJob): boolean {
-    if (disposed || !Server.IsLive() || !isServerConnected(job.serverId)) return false
-    if (!getPrefs().summarizeFinished) return false
-
-    if (!findVisibleRootForSubagent(job.serverId, job.sessionId)) return false
+  function canPersistSummaryJob(job: SummaryQueueJob): boolean {
+    if (disposed || !getPrefs().summarizeFinished) return false
     if (isSessionRunning(job.serverId, job.sessionId)) return false
 
     const cache = getCache(job.serverId)
@@ -522,6 +545,103 @@ export default plugin.defineWindow((ctx) => {
 
     const currentAnchor = getCurrentAnchorForSession(job.serverId, job.sessionId, job.finishedAt)
     return currentAnchor === job.anchor
+  }
+
+  function isSummaryJobEligible(job: SummaryQueueJob): boolean {
+    if (!Server.IsLive() || !isServerConnected(job.serverId)) return false
+    if (!findVisibleRootForSubagent(job.serverId, job.sessionId)) return false
+    return canPersistSummaryJob(job)
+  }
+
+  function probePopoverMounted(serverId: string, sessionId: string): Promise<boolean> {
+    if (disposed) return Promise.resolve(false)
+    if (
+      !lastPopoverSession ||
+      lastPopoverSession.serverId !== serverId ||
+      lastPopoverSession.sessionId !== sessionId
+    ) {
+      return Promise.resolve(false)
+    }
+
+    if (
+      popoverProbe &&
+      popoverProbe.serverId === serverId &&
+      popoverProbe.sessionId === sessionId
+    ) {
+      return popoverProbe.promise
+    }
+    if (popoverProbe) {
+      settlePopoverProbe(false)
+    }
+
+    const targetUiVer = uiChanged.Version() + 1
+    let resolveProbe!: (alive: boolean) => void
+    const promise = new Promise<boolean>((resolve) => {
+      resolveProbe = resolve
+    })
+    const timer = setTimeout(() => {
+      const alive =
+        !disposed &&
+        lastPopoverSession != null &&
+        lastPopoverSession.serverId === serverId &&
+        lastPopoverSession.sessionId === sessionId &&
+        lastPopoverSession.uiVer >= targetUiVer
+      if (!alive) {
+        if (
+          lastPopoverSession &&
+          lastPopoverSession.serverId === serverId &&
+          lastPopoverSession.sessionId === sessionId
+        ) {
+          lastPopoverSession = undefined
+        }
+        summaryQueue.clearPending()
+      }
+      settlePopoverProbe(alive)
+    }, POPOVER_PROBE_TIMEOUT_MS)
+
+    popoverProbe = {
+      serverId,
+      sessionId,
+      targetUiVer,
+      timer,
+      resolve: resolveProbe,
+      promise,
+    }
+
+    uiChanged.Fire()
+    return promise
+  }
+
+  async function confirmSummarySurfaceVisible(job: SummaryQueueJob): Promise<boolean> {
+    if (disposed) return false
+    const routed = Sessions.Routed()
+    if (!routed || routed.serverId !== job.serverId) return false
+
+    const visibleIds = visibleByRoot.get(sessionCompositeKey(routed.serverId, routed.id))
+    if (!visibleIds || !visibleIds.has(job.sessionId)) return false
+
+    if (Layout.PanelState(PANEL_TAB_ID, routed.id) === "visible") {
+      return true
+    }
+
+    if (
+      !lastPopoverSession ||
+      lastPopoverSession.serverId !== routed.serverId ||
+      lastPopoverSession.sessionId !== routed.id
+    ) {
+      return false
+    }
+
+    const mounted = await probePopoverMounted(routed.serverId, routed.id)
+    if (disposed || !mounted) return false
+
+    const currentRouted = Sessions.Routed()
+    if (!currentRouted || currentRouted.serverId !== job.serverId || currentRouted.id !== routed.id) {
+      return false
+    }
+    return Boolean(
+      visibleByRoot.get(sessionCompositeKey(currentRouted.serverId, currentRouted.id))?.has(job.sessionId),
+    )
   }
 
   function makeDataSource(
@@ -607,6 +727,8 @@ export default plugin.defineWindow((ctx) => {
     maxConcurrent: MAX_CONCURRENT_SUMMARIES,
     maxAttempted: MAX_ATTEMPTED_SUMMARIES,
     isEligible: isSummaryJobEligible,
+    canPersist: canPersistSummaryJob,
+    confirmVisible: confirmSummarySurfaceVisible,
     hasCachedSummary: (job) => {
       const existing = summaryCache.get(sessionCompositeKey(job.serverId, job.sessionId))
       return Boolean(existing && existing.anchor === job.anchor)
@@ -738,7 +860,7 @@ export default plugin.defineWindow((ctx) => {
       }
     }
     if (lastPopoverSession?.serverId === serverId && lastPopoverSession?.sessionId === sessionId) {
-      lastPopoverSession = undefined
+      clearPopoverState()
     }
 
     summaryQueue.removeSession(serverId, sessionId, { clearAttempted: true })
@@ -1100,16 +1222,24 @@ export default plugin.defineWindow((ctx) => {
     ensureRootSynced(serverId, sessionId)
 
     const now = Date.now()
-    if (mode === "popover") {
-      lastPopoverSession = { serverId, sessionId, renderedAt: now }
-    }
-
     const dataVer = dataChanged.Version()
     const uiVer = uiChanged.Version()
     const prefsVer = prefsStore.Version()
     const summariesVer = summariesStore.Version()
     const localeId = I18n.Locale().id
     const dark = view.dark
+
+    if (mode === "popover") {
+      lastPopoverSession = { serverId, sessionId, renderedAt: now, uiVer }
+      if (
+        popoverProbe &&
+        popoverProbe.serverId === serverId &&
+        popoverProbe.sessionId === sessionId &&
+        uiVer >= popoverProbe.targetUiVer
+      ) {
+        settlePopoverProbe(true)
+      }
+    }
 
     const memoKey = `sap-list:${mode}:${serverId}:${sessionId}`
     const memoVersion = `${dataVer}:${uiVer}:${prefsVer}:${summariesVer}:${localeId}:${dark}`
@@ -1205,7 +1335,7 @@ export default plugin.defineWindow((ctx) => {
   })
 
   Sessions.RoutedChanged.Connect((session) => {
-    lastPopoverSession = undefined
+    clearPopoverState()
     summaryQueue.clearPending()
     if (session) {
       const cache = getCache(session.serverId)
@@ -1535,6 +1665,7 @@ export default plugin.defineWindow((ctx) => {
   // Cleanup timers and pending summary tasks on reload / disable / window close -----------------
   ctx.Disposing.Connect(() => {
     disposed = true
+    clearPopoverState()
     if (tickTimer != null) {
       clearInterval(tickTimer)
       tickTimer = null
@@ -1569,6 +1700,13 @@ export default plugin.defineWindow((ctx) => {
       const serverId = resolveServerId(props.sessionId)
       fetchActive(serverId)
       fetchChildren(serverId, props.sessionId, 0)
+    },
+    onClose: (props) => {
+      const serverId = resolveServerId(props.sessionId)
+      const active = getActivePreviewRoot()
+      if (!active || active.serverId !== serverId || active.sessionId !== props.sessionId) {
+        summaryQueue.clearPending()
+      }
     },
     render: (view, props) => {
       const serverId = resolveServerId(props.sessionId)
@@ -1620,12 +1758,12 @@ export default plugin.defineWindow((ctx) => {
         sessionId: props.sessionId,
         mode: "popover",
         onPinPanel: () => {
-          lastPopoverSession = undefined
+          clearPopoverState()
           Layout.OpenPanel(PANEL_TAB_ID, { sessionId: props.sessionId })
           Popover.Close()
         },
         onOpenSession: (childId) => {
-          lastPopoverSession = undefined
+          clearPopoverState()
           Tabs.Open({ server: serverId, sessionId: childId, focus: true })
           Popover.Close()
         },

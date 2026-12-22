@@ -1,4 +1,6 @@
-# opencode-native-notify
+# opencode-native-notify (Deprecated)
+
+> **Deprecated:** Native OS notifications with click-to-focus session switching are now fixed and built into the new non-Electron OpenCode Desktop (Rune) app, so this plugin is no longer needed. Its legacy Electron `.cjs` GUI bundle also no longer loads in OpenCode Desktop.
 
 OpenCode Desktop V2 plugin that adds a native `desktop_notify` agent tool and RPC so notifications come directly from OpenCode Desktop instead of `osascript` / Script Editor. Clicking a notification brings OpenCode Desktop to the front and opens the exact session that sent it.
 

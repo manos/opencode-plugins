@@ -1,7 +1,7 @@
 #:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
 id = "subagent-preview"
 name = "Subagent Preview"
-version = "0.2.1"
+version = "0.3.0"
 contract = "1.22"
 entry = "init.ts"
 description = "Collapsible live preview of parallel subagents above the composer and in a dockable side panel"
@@ -11,6 +11,10 @@ license = "MIT"
 
 [[stores]]
 name = "prefs"
+scope = "global"
+
+[[stores]]
+name = "summaries"
 scope = "global"
 
 [[settings_search]]
@@ -40,3 +44,10 @@ page = "general"
 title = "Default subagent sort order"
 description = "Choose how subagents are ordered in the preview popover and side panel (running subagents always stay first)"
 keywords = "subagent sort order newest oldest status duration"
+
+[[settings_search]]
+id = "subagent-preview-summarize"
+page = "general"
+title = "Summarize finished subagents"
+description = "Use a fast model to write a one-line summary for finished subagents"
+keywords = "subagent summary summarize fast model finished completed"

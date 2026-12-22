@@ -11,7 +11,17 @@ import {
   type SubagentMessageInfo,
   type SubagentSessionInfo,
   type SubagentSort,
+  type SubagentWaitingState,
 } from "./subagents"
+import {
+  createSummaryQueue,
+  getSummaryAnchor,
+  pruneSummaryCache,
+  resolveActivePreviewRoot,
+  type CachedSummaryEntry,
+  type SummaryCatalogModel,
+  type SummaryQueueJob,
+} from "./summary"
 import {
   buildSortOptions,
   DEFAULT_MAX_FINISHED,
@@ -23,6 +33,7 @@ interface SubagentPrefs {
   includeCompleted: boolean
   showWhenSingle: boolean
   sort: SubagentSort
+  summarizeFinished: boolean
 }
 
 interface ServerCache {
@@ -56,12 +67,27 @@ const MESSAGE_FETCH_LIMIT = 40
 const CHILD_FETCH_LIMIT = 100
 const MESSAGE_POLL_FALLBACK_MS = 3_000
 const POPOVER_ACTIVE_WINDOW_MS = 2_500
+const POPOVER_PROBE_TIMEOUT_MS = 250
+const MAX_CONCURRENT_SUMMARIES = 2
+const MAX_STORED_SUMMARIES = 100
+const MAX_ATTEMPTED_SUMMARIES = 500
+const MAX_VISIBILITY_FAILURES = 2
+const SUMMARY_REQUEST_TIMEOUT_SEC = 25
 
 const DEFAULT_PREFS: SubagentPrefs = {
   enabled: true,
   includeCompleted: true,
   showWhenSingle: false,
   sort: "newest",
+  summarizeFinished: true,
+}
+
+function sessionCompositeKey(serverId: string, sessionId: string): string {
+  return `${serverId}\n${sessionId}`
+}
+
+function catalogScopeKey(serverId: string, directory?: string): string {
+  return `${serverId}\n${directory ?? ""}`
 }
 
 const IMMEDIATE_ACTIVITY_EVENTS = new Set<string>([
@@ -203,16 +229,82 @@ export default plugin.defineWindow((ctx) => {
   const Models = ctx.GetService("Models")
 
   const prefsStore = Store.Value<SubagentPrefs>("prefs", DEFAULT_PREFS)
+  const summariesStore = Store.Value<Record<string, CachedSummaryEntry>>("summaries", {})
   const dataChanged = ctx.CreateSignal()
   const uiChanged = ctx.CreateSignal()
 
   const caches = new Map<string, ServerCache>()
   const uiStates = new Map<string, SessionUiState>()
+  const summaryCache = new Map<string, CachedSummaryEntry>()
+  const catalogByScope = new Map<string, SummaryCatalogModel[]>()
+  const catalogInflight = new Map<string, Promise<SummaryCatalogModel[]>>()
+  const visibleByRoot = new Map<string, Set<string>>()
+
+  interface PopoverLivenessProbe {
+    readonly serverId: string
+    readonly sessionId: string
+    readonly targetUiVer: number
+    readonly timer: number
+    readonly resolve: (alive: boolean) => void
+    readonly promise: Promise<boolean>
+  }
 
   let disposed = false
-  let lastPopoverSession: { serverId: string; sessionId: string; renderedAt: number } | undefined
+  let writingSummariesStore = false
+  let lastPopoverSession:
+    | { serverId: string; sessionId: string; renderedAt: number; uiVer: number }
+    | undefined
+  let popoverProbe: PopoverLivenessProbe | undefined
   let tickTimer: number | null = null
   let tickCount = 0
+
+  function settlePopoverProbe(alive: boolean): void {
+    const active = popoverProbe
+    if (!active) return
+    popoverProbe = undefined
+    clearTimeout(active.timer)
+    active.resolve(alive)
+  }
+
+  function clearPopoverState(): void {
+    lastPopoverSession = undefined
+    settlePopoverProbe(false)
+  }
+
+  function reloadSummaryCacheFromStore(): void {
+    summaryCache.clear()
+    const raw = summariesStore.Get() as Record<string, unknown> | null | undefined
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return
+    for (const [key, value] of Object.entries(raw)) {
+      const entry = asRecord(value)
+      const text = asString(entry?.text)
+      const anchor = asString(entry?.anchor)
+      const updatedAt = asNumber(entry?.updatedAt)
+      if (text && anchor && updatedAt != null) {
+        summaryCache.set(key, { text, anchor, updatedAt })
+      }
+    }
+  }
+
+  function persistSummaryCache(): void {
+    const record: Record<string, CachedSummaryEntry> = {}
+    for (const [key, entry] of summaryCache) {
+      record[key] = entry
+    }
+    const pruned = pruneSummaryCache(record, MAX_STORED_SUMMARIES)
+    summaryCache.clear()
+    for (const [key, entry] of Object.entries(pruned)) {
+      summaryCache.set(key, entry)
+    }
+    writingSummariesStore = true
+    try {
+      summariesStore.Set(pruned)
+    } finally {
+      writingSummariesStore = false
+    }
+  }
+
+  reloadSummaryCacheFromStore()
 
   function getPrefs(): SubagentPrefs {
     const raw = prefsStore.Get() as Partial<SubagentPrefs> | null | undefined
@@ -227,16 +319,25 @@ export default plugin.defineWindow((ctx) => {
           ? raw.showWhenSingle
           : DEFAULT_PREFS.showWhenSingle,
       sort: isSubagentSort(raw?.sort) ? raw.sort : DEFAULT_PREFS.sort,
+      summarizeFinished:
+        typeof raw?.summarizeFinished === "boolean"
+          ? raw.summarizeFinished
+          : DEFAULT_PREFS.summarizeFinished,
     }
   }
 
   function updatePrefs(patch: Partial<SubagentPrefs>): void {
     const current = getPrefs()
+    const nextSummarize = patch.summarizeFinished ?? current.summarizeFinished
+    if (!nextSummarize) {
+      summaryQueue.clearPending()
+    }
     prefsStore.Set({
       enabled: patch.enabled ?? current.enabled,
       includeCompleted: patch.includeCompleted ?? current.includeCompleted,
       showWhenSingle: patch.showWhenSingle ?? current.showWhenSingle,
       sort: patch.sort ?? current.sort,
+      summarizeFinished: nextSummarize,
     })
     dataChanged.Fire()
   }
@@ -251,7 +352,7 @@ export default plugin.defineWindow((ctx) => {
   }
 
   function getUiState(serverId: string, sessionId: string): SessionUiState {
-    const key = `${serverId}\n${sessionId}`
+    const key = sessionCompositeKey(serverId, sessionId)
     let state = uiStates.get(key)
     if (!state) {
       state = { expanded: {}, seeded: false, showAllFinished: false }
@@ -264,7 +365,291 @@ export default plugin.defineWindow((ctx) => {
     return Sessions.Get(sessionId)?.serverId ?? Servers.Current() ?? "local"
   }
 
-  function makeDataSource(serverId: string, now: number): SubagentDataSource {
+  function resolveDirectory(
+    serverId: string,
+    sessionId: string,
+    rootSessionId?: string,
+  ): string | undefined {
+    const childDir = Sessions.Get(sessionId, serverId)?.directory
+    if (childDir) return childDir
+    if (rootSessionId) {
+      const rootDir = Sessions.Get(rootSessionId, serverId)?.directory
+      if (rootDir) return rootDir
+    }
+    const routed = Sessions.Routed()
+    if (routed && routed.serverId === serverId && routed.directory) return routed.directory
+    return undefined
+  }
+
+  function isServerConnected(serverId?: string): boolean {
+    if (!Server.IsLive()) return false
+    if (!serverId) return true
+    const info = Servers.List().find((s) => s.key === serverId)
+    return info ? info.state === "ready" : true
+  }
+
+  function getFallbackCatalog(): SummaryCatalogModel[] {
+    return Models.List().map((m) => ({
+      providerID: m.providerId,
+      id: m.modelId,
+      name: m.name,
+      enabled: true,
+      status: "active",
+    }))
+  }
+
+  function getCatalogForScope(serverId: string, directory?: string): SummaryCatalogModel[] | undefined {
+    const scoped = catalogByScope.get(catalogScopeKey(serverId, directory))
+    if (scoped && scoped.length > 0) return scoped
+    if (directory) {
+      const serverFallback = catalogByScope.get(catalogScopeKey(serverId, ""))
+      if (serverFallback && serverFallback.length > 0) return serverFallback
+    }
+    return undefined
+  }
+
+  async function loadCatalog(serverId: string, directory?: string): Promise<SummaryCatalogModel[]> {
+    const cached = getCatalogForScope(serverId, directory)
+    if (cached) return cached
+
+    const key = catalogScopeKey(serverId, directory)
+    const existing = catalogInflight.get(key)
+    if (existing) return existing
+
+    if (!isServerConnected(serverId)) {
+      return getFallbackCatalog()
+    }
+
+    const promise = (async (): Promise<SummaryCatalogModel[]> => {
+      try {
+        const opts: ServerRequestOptions = { server: serverId }
+        if (directory) opts.directory = directory
+        const res = await Server.RequestAsync<{ data?: unknown[] } | unknown[]>(
+          "GET",
+          "/api/model",
+          undefined,
+          opts,
+        )
+        if (!disposed && res.ok && res.json) {
+          const raw = Array.isArray(res.json)
+            ? res.json
+            : Array.isArray(res.json.data)
+              ? res.json.data
+              : []
+          const models = raw as SummaryCatalogModel[]
+          if (models.length > 0) {
+            catalogByScope.set(key, models)
+            return models
+          }
+        }
+      } catch {
+        // Silent fallback to host Models.List()
+      } finally {
+        catalogInflight.delete(key)
+      }
+      return getFallbackCatalog()
+    })()
+
+    catalogInflight.set(key, promise)
+    return promise
+  }
+
+  function recordVisibleSubagents(
+    serverId: string,
+    rootSessionId: string,
+    visible: readonly SubagentItem[],
+  ): void {
+    const key = sessionCompositeKey(serverId, rootSessionId)
+    const ids = new Set<string>()
+    for (const item of visible) {
+      ids.add(item.id)
+    }
+    visibleByRoot.set(key, ids)
+  }
+
+  function getActivePreviewRoot(
+    now = Date.now(),
+  ): { readonly serverId: string; readonly sessionId: string } | undefined {
+    const routed = Sessions.Routed()
+    const panelVisible =
+      routed != null && Layout.PanelState(PANEL_TAB_ID, routed.id) === "visible"
+    return resolveActivePreviewRoot({
+      routed: routed ? { serverId: routed.serverId, sessionId: routed.id } : null,
+      panelVisible,
+      lastPopover: lastPopoverSession,
+      now,
+      popoverActiveWindowMs: POPOVER_ACTIVE_WINDOW_MS,
+    })
+  }
+
+  function isSessionRunning(serverId: string, sessionId: string): boolean {
+    const cache = getCache(serverId)
+    if (cache.active.has(sessionId)) return true
+    const host = Sessions.Get(sessionId, serverId)
+    return Boolean(
+      host &&
+        (host.busy ||
+          host.status === "busy" ||
+          host.status === "waiting-permission" ||
+          host.status === "waiting-question"),
+    )
+  }
+
+  function getCurrentAnchorForSession(
+    serverId: string,
+    sessionId: string,
+    fallbackFinishedAt?: number,
+  ): string | undefined {
+    const cache = getCache(serverId)
+    const messages = cache.messages.get(sessionId)
+    if (!messages || messages.length === 0) return undefined
+    const currentInfo = cache.sessions.get(sessionId)
+    const currentHost = Sessions.Get(sessionId, serverId)
+    const mergedInfo = currentHost
+      ? sessionFromHost(currentHost, currentInfo, fallbackFinishedAt ?? Date.now())
+      : currentInfo
+    const finishedAt = mergedInfo?.time?.idle ?? mergedInfo?.time?.updated ?? fallbackFinishedAt
+    return getSummaryAnchor(messages, finishedAt)
+  }
+
+  function findVisibleRootForSubagent(serverId: string, sessionId: string): string | undefined {
+    const activeRoot = getActivePreviewRoot()
+    if (!activeRoot || activeRoot.serverId !== serverId) return undefined
+    const visibleIds = visibleByRoot.get(sessionCompositeKey(activeRoot.serverId, activeRoot.sessionId))
+    return visibleIds?.has(sessionId) ? activeRoot.sessionId : undefined
+  }
+
+  function canPersistSummaryJob(job: SummaryQueueJob): boolean {
+    if (disposed || !getPrefs().summarizeFinished) return false
+    if (isSessionRunning(job.serverId, job.sessionId)) return false
+
+    const cache = getCache(job.serverId)
+    if (!cache.syncedMessages.has(job.sessionId)) return false
+    if (
+      cache.inflightMessages.has(job.sessionId) ||
+      cache.messageTimers.has(job.sessionId) ||
+      cache.pendingMessageRefresh.has(job.sessionId)
+    ) {
+      return false
+    }
+
+    const currentInfo = cache.sessions.get(job.sessionId)
+    const currentHost = Sessions.Get(job.sessionId, job.serverId)
+    if (
+      currentInfo?.outcome === "failed" ||
+      currentInfo?.time?.archived != null ||
+      currentHost?.status === "error" ||
+      currentHost?.lastErrorStatus != null
+    ) {
+      return false
+    }
+
+    const currentAnchor = getCurrentAnchorForSession(job.serverId, job.sessionId, job.finishedAt)
+    return currentAnchor === job.anchor
+  }
+
+  function isSummaryJobEligible(job: SummaryQueueJob): boolean {
+    if (!Server.IsLive() || !isServerConnected(job.serverId)) return false
+    if (!findVisibleRootForSubagent(job.serverId, job.sessionId)) return false
+    return canPersistSummaryJob(job)
+  }
+
+  function probePopoverMounted(serverId: string, sessionId: string): Promise<boolean> {
+    if (disposed) return Promise.resolve(false)
+    if (
+      !lastPopoverSession ||
+      lastPopoverSession.serverId !== serverId ||
+      lastPopoverSession.sessionId !== sessionId
+    ) {
+      return Promise.resolve(false)
+    }
+
+    if (
+      popoverProbe &&
+      popoverProbe.serverId === serverId &&
+      popoverProbe.sessionId === sessionId
+    ) {
+      return popoverProbe.promise
+    }
+    if (popoverProbe) {
+      settlePopoverProbe(false)
+    }
+
+    const targetUiVer = uiChanged.Version() + 1
+    let resolveProbe!: (alive: boolean) => void
+    const promise = new Promise<boolean>((resolve) => {
+      resolveProbe = resolve
+    })
+    const timer = setTimeout(() => {
+      const alive =
+        !disposed &&
+        lastPopoverSession != null &&
+        lastPopoverSession.serverId === serverId &&
+        lastPopoverSession.sessionId === sessionId &&
+        lastPopoverSession.uiVer >= targetUiVer
+      if (!alive) {
+        if (
+          lastPopoverSession &&
+          lastPopoverSession.serverId === serverId &&
+          lastPopoverSession.sessionId === sessionId
+        ) {
+          lastPopoverSession = undefined
+        }
+        summaryQueue.clearPending()
+      }
+      settlePopoverProbe(alive)
+    }, POPOVER_PROBE_TIMEOUT_MS)
+
+    popoverProbe = {
+      serverId,
+      sessionId,
+      targetUiVer,
+      timer,
+      resolve: resolveProbe,
+      promise,
+    }
+
+    uiChanged.Fire()
+    return promise
+  }
+
+  async function confirmSummarySurfaceVisible(job: SummaryQueueJob): Promise<boolean> {
+    if (disposed) return false
+    const routed = Sessions.Routed()
+    if (!routed || routed.serverId !== job.serverId) return false
+
+    const visibleIds = visibleByRoot.get(sessionCompositeKey(routed.serverId, routed.id))
+    if (!visibleIds || !visibleIds.has(job.sessionId)) return false
+
+    if (Layout.PanelState(PANEL_TAB_ID, routed.id) === "visible") {
+      return true
+    }
+
+    if (
+      !lastPopoverSession ||
+      lastPopoverSession.serverId !== routed.serverId ||
+      lastPopoverSession.sessionId !== routed.id
+    ) {
+      return false
+    }
+
+    const mounted = await probePopoverMounted(routed.serverId, routed.id)
+    if (disposed || !mounted) return false
+
+    const currentRouted = Sessions.Routed()
+    if (!currentRouted || currentRouted.serverId !== job.serverId || currentRouted.id !== routed.id) {
+      return false
+    }
+    return Boolean(
+      visibleByRoot.get(sessionCompositeKey(currentRouted.serverId, currentRouted.id))?.has(job.sessionId),
+    )
+  }
+
+  function makeDataSource(
+    serverId: string,
+    now: number,
+    summarizeFinished: boolean,
+  ): SubagentDataSource {
     const cache = getCache(serverId)
     const merged = new Map<string, SubagentSessionInfo>()
 
@@ -302,6 +687,24 @@ export default plugin.defineWindow((ctx) => {
         return cache.active.has(id) ? "running" : "idle"
       },
       messages: (id) => cache.messages.get(id) ?? [],
+      waiting: (id): SubagentWaitingState | undefined => {
+        const host = hostById.get(id) ?? Sessions.Get(id, serverId)
+        if (host?.status === "waiting-permission") return "permission"
+        if (host?.status === "waiting-question") return "question"
+        return undefined
+      },
+      summary: summarizeFinished
+        ? (id) => {
+            const entry = summaryCache.get(sessionCompositeKey(serverId, id))
+            if (!entry) return undefined
+            const messages = cache.messages.get(id)
+            if (!messages || messages.length === 0) return undefined
+            const info = merged.get(id)
+            const finishedAt = info?.time?.idle ?? info?.time?.updated ?? now
+            const anchor = getSummaryAnchor(messages, finishedAt)
+            return entry.anchor === anchor ? entry.text : undefined
+          }
+        : undefined,
     }
   }
 
@@ -314,11 +717,111 @@ export default plugin.defineWindow((ctx) => {
     return collectSubagents({
       rootSessionId: sessionId,
       background: [],
-      source: makeDataSource(serverId, now),
+      source: makeDataSource(serverId, now, prefs.summarizeFinished),
       includeCompleted: prefs.includeCompleted,
       sort: prefs.sort,
       now,
     })
+  }
+
+  const summaryQueue = createSummaryQueue({
+    maxConcurrent: MAX_CONCURRENT_SUMMARIES,
+    maxAttempted: MAX_ATTEMPTED_SUMMARIES,
+    maxVisibilityFailures: MAX_VISIBILITY_FAILURES,
+    isEligible: isSummaryJobEligible,
+    canPersist: canPersistSummaryJob,
+    confirmVisible: confirmSummarySurfaceVisible,
+    hasCachedSummary: (job) => {
+      const existing = summaryCache.get(sessionCompositeKey(job.serverId, job.sessionId))
+      return Boolean(existing && existing.anchor === job.anchor)
+    },
+    getMessages: (job) => getCache(job.serverId).messages.get(job.sessionId),
+    getPreferredProviderId: (job) =>
+      job.preferredProviderID ??
+      Sessions.Get(job.sessionId, job.serverId)?.providerId ??
+      Sessions.Routed()?.providerId,
+    loadCatalog: (job) => loadCatalog(job.serverId, job.directory),
+    generate: async (job, model, prompt) => {
+      const requestOpts: ServerRequestOptions = {
+        server: job.serverId,
+        timeout: SUMMARY_REQUEST_TIMEOUT_SEC,
+      }
+      if (job.directory) requestOpts.directory = job.directory
+      const res = await Server.RequestAsync<{ data?: { text?: string }; text?: string }>(
+        "POST",
+        "/api/experimental/generate/text",
+        {
+          model: { providerID: model.providerID, id: model.id },
+          prompt,
+        },
+        requestOpts,
+      )
+      if (disposed || !res.ok || !res.json) return null
+      if (typeof res.json.data?.text === "string") return res.json.data.text
+      if (typeof res.json.text === "string") return res.json.text
+      return null
+    },
+    onSummary: (job, text) => {
+      summaryCache.set(sessionCompositeKey(job.serverId, job.sessionId), {
+        text,
+        anchor: job.anchor,
+        updatedAt: Date.now(),
+      })
+      persistSummaryCache()
+      dataChanged.Fire()
+    },
+    spawn: (fn) => task.spawn(fn),
+  })
+
+  function queueSummaryIfNeeded(
+    serverId: string,
+    directory: string | undefined,
+    item: SubagentItem,
+  ): void {
+    if (disposed || !Server.IsLive()) return
+    if (!getPrefs().summarizeFinished) return
+    if (item.state !== "done" && item.state !== "interrupted") return
+
+    const cache = getCache(serverId)
+    const messages = cache.messages.get(item.id)
+    if (!messages || messages.length === 0) return
+
+    const anchor = getSummaryAnchor(messages, item.finishedAt)
+    const enqueued = summaryQueue.enqueue({
+      serverId,
+      sessionId: item.id,
+      directory,
+      anchor,
+      finishedAt: item.finishedAt,
+      title: item.title,
+      agent: item.agent,
+      state: item.state,
+      preferredProviderID: item.providerId,
+    })
+    if (enqueued && lastPopoverSession) {
+      ensureTickTimer()
+    }
+  }
+
+  function maybeQueueSummaryForVisibleSubagent(serverId: string, sessionId: string): void {
+    if (disposed || !Server.IsLive()) return
+    const prefs = getPrefs()
+    if (!prefs.summarizeFinished) return
+
+    const rootSessionId = findVisibleRootForSubagent(serverId, sessionId)
+    if (!rootSessionId) return
+
+    const items = getSubagentsForSession(serverId, rootSessionId, prefs)
+    const uiState = getUiState(serverId, rootSessionId)
+    const { visible } = partitionVisibleSubagents(items, {
+      maxFinished: DEFAULT_MAX_FINISHED,
+      showAll: uiState.showAllFinished,
+    })
+    const item = visible.find((candidate) => candidate.id === sessionId)
+    if (!item || (item.state !== "done" && item.state !== "interrupted")) return
+
+    const dir = resolveDirectory(serverId, item.id, rootSessionId)
+    queueSummaryIfNeeded(serverId, dir, item)
   }
 
   function evictSession(serverId: string, sessionId: string): boolean {
@@ -349,9 +852,22 @@ export default plugin.defineWindow((ctx) => {
       cache.childrenTimers.delete(sessionId)
     }
 
-    uiStates.delete(`${serverId}\n${sessionId}`)
+    const compositeKey = sessionCompositeKey(serverId, sessionId)
+    uiStates.delete(compositeKey)
+    visibleByRoot.delete(compositeKey)
+    const serverPrefix = `${serverId}\n`
+    for (const [rootKey, ids] of visibleByRoot) {
+      if (rootKey.startsWith(serverPrefix)) {
+        ids.delete(sessionId)
+      }
+    }
     if (lastPopoverSession?.serverId === serverId && lastPopoverSession?.sessionId === sessionId) {
-      lastPopoverSession = undefined
+      clearPopoverState()
+    }
+
+    summaryQueue.removeSession(serverId, sessionId, { clearAttempted: true })
+    if (summaryCache.delete(compositeKey)) {
+      persistSummaryCache()
     }
 
     return hadSession || hadActive || hadMessages || hadKnown
@@ -516,6 +1032,7 @@ export default plugin.defineWindow((ctx) => {
     cache.lastMessageFetchAt.set(sessionId, Date.now())
 
     task.spawn(async () => {
+      let fetchedOk = false
       try {
         const res = await Server.RequestAsync<{ data?: SubagentMessageInfo[] }>(
           "GET",
@@ -532,11 +1049,14 @@ export default plugin.defineWindow((ctx) => {
         // Server returns newest-first for order=desc; reverse into chronological order for preview extraction.
         const chronological = rawList.slice().reverse()
         cache.messages.set(sessionId, chronological)
+        fetchedOk = true
         dataChanged.Fire()
       } finally {
         cache.inflightMessages.delete(sessionId)
         if (!disposed && cache.pendingMessageRefresh.delete(sessionId)) {
           fetchMessages(serverId, sessionId)
+        } else if (fetchedOk && !disposed) {
+          maybeQueueSummaryForVisibleSubagent(serverId, sessionId)
         }
       }
     })
@@ -576,16 +1096,36 @@ export default plugin.defineWindow((ctx) => {
     })
   }
 
-  function ensureVisibleSynced(serverId: string, visible: readonly SubagentItem[]): void {
+  function ensureVisibleSynced(
+    serverId: string,
+    rootSessionId: string,
+    visible: readonly SubagentItem[],
+  ): void {
     if (disposed || !Server.IsLive()) return
     const cache = getCache(serverId)
     const needMsgs: string[] = []
     const needChildren: Array<{ id: string; depth: number }> = []
+    const needSummaries: SubagentItem[] = []
+    const summarizeFinished = getPrefs().summarizeFinished
 
     for (const item of visible) {
-      if (!cache.syncedMessages.has(item.id) && !cache.inflightMessages.has(item.id)) {
+      const messagesSynced = cache.syncedMessages.has(item.id)
+      const messagesBusy =
+        cache.inflightMessages.has(item.id) ||
+        cache.messageTimers.has(item.id) ||
+        cache.pendingMessageRefresh.has(item.id)
+
+      if (!messagesSynced && !cache.inflightMessages.has(item.id)) {
         needMsgs.push(item.id)
+      } else if (
+        summarizeFinished &&
+        messagesSynced &&
+        !messagesBusy &&
+        (item.state === "done" || item.state === "interrupted")
+      ) {
+        needSummaries.push(item)
       }
+
       if (
         item.depth < MAX_SYNC_DEPTH &&
         !cache.syncedChildren.has(item.id) &&
@@ -595,7 +1135,7 @@ export default plugin.defineWindow((ctx) => {
       }
     }
 
-    if (needMsgs.length === 0 && needChildren.length === 0) return
+    if (needMsgs.length === 0 && needChildren.length === 0 && needSummaries.length === 0) return
 
     task.defer(() => {
       if (disposed) return
@@ -605,6 +1145,10 @@ export default plugin.defineWindow((ctx) => {
       for (const entry of needChildren) {
         fetchChildren(serverId, entry.id, entry.depth)
       }
+      for (const item of needSummaries) {
+        const dir = resolveDirectory(serverId, item.id, rootSessionId)
+        queueSummaryIfNeeded(serverId, dir, item)
+      }
     })
   }
 
@@ -613,17 +1157,7 @@ export default plugin.defineWindow((ctx) => {
     tickTimer = setInterval(() => {
       if (disposed) return
       const now = Date.now()
-      const routed = Sessions.Routed()
-      const panelVisible =
-        routed != null && Layout.PanelState(PANEL_TAB_ID, routed.id) === "visible"
-      const popoverActive =
-        lastPopoverSession != null && now - lastPopoverSession.renderedAt < POPOVER_ACTIVE_WINDOW_MS
-
-      const target = popoverActive
-        ? { serverId: lastPopoverSession!.serverId, sessionId: lastPopoverSession!.sessionId }
-        : panelVisible && routed
-          ? { serverId: routed.serverId, sessionId: routed.id }
-          : undefined
+      const target = getActivePreviewRoot(now)
 
       if (!target) {
         if (tickTimer != null) {
@@ -636,7 +1170,15 @@ export default plugin.defineWindow((ctx) => {
       const prefs = getPrefs()
       const items = getSubagentsForSession(target.serverId, target.sessionId, prefs, now)
       const running = items.filter((item) => item.state === "running")
-      if (running.length === 0) {
+      const popoverActive =
+        lastPopoverSession != null &&
+        lastPopoverSession.serverId === target.serverId &&
+        lastPopoverSession.sessionId === target.sessionId &&
+        now - lastPopoverSession.renderedAt < POPOVER_ACTIVE_WINDOW_MS
+      const keepAliveForPopoverSummaries =
+        popoverActive && (summaryQueue.pendingCount > 0 || summaryQueue.inflightCount > 0)
+
+      if (running.length === 0 && !keepAliveForPopoverSummaries) {
         if (tickTimer != null) {
           clearInterval(tickTimer)
           tickTimer = null
@@ -647,7 +1189,7 @@ export default plugin.defineWindow((ctx) => {
       tickCount += 1
       uiChanged.Fire()
 
-      if (tickCount % 3 === 0) {
+      if (running.length > 0 && tickCount % 3 === 0) {
         const cache = getCache(target.serverId)
         for (const item of running) {
           const lastAt = cache.lastMessageFetchAt.get(item.id) ?? 0
@@ -682,18 +1224,27 @@ export default plugin.defineWindow((ctx) => {
     ensureRootSynced(serverId, sessionId)
 
     const now = Date.now()
-    if (mode === "popover") {
-      lastPopoverSession = { serverId, sessionId, renderedAt: now }
-    }
-
     const dataVer = dataChanged.Version()
     const uiVer = uiChanged.Version()
     const prefsVer = prefsStore.Version()
+    const summariesVer = summariesStore.Version()
     const localeId = I18n.Locale().id
     const dark = view.dark
 
+    if (mode === "popover") {
+      lastPopoverSession = { serverId, sessionId, renderedAt: now, uiVer }
+      if (
+        popoverProbe &&
+        popoverProbe.serverId === serverId &&
+        popoverProbe.sessionId === sessionId &&
+        uiVer >= popoverProbe.targetUiVer
+      ) {
+        settlePopoverProbe(true)
+      }
+    }
+
     const memoKey = `sap-list:${mode}:${serverId}:${sessionId}`
-    const memoVersion = `${dataVer}:${uiVer}:${prefsVer}:${localeId}:${dark}`
+    const memoVersion = `${dataVer}:${uiVer}:${prefsVer}:${summariesVer}:${localeId}:${dark}`
 
     return view.Memo(memoKey, memoVersion, () => {
       const prefs = getPrefs()
@@ -703,6 +1254,8 @@ export default plugin.defineWindow((ctx) => {
         maxFinished: DEFAULT_MAX_FINISHED,
         showAll: uiState.showAllFinished,
       })
+
+      recordVisibleSubagents(serverId, sessionId, visible)
 
       if (!uiState.seeded && visible.length > 0) {
         const initial = resolveInitialExpanded(visible)
@@ -714,7 +1267,7 @@ export default plugin.defineWindow((ctx) => {
         uiState.seeded = true
       }
 
-      ensureVisibleSynced(serverId, visible)
+      ensureVisibleSynced(serverId, sessionId, visible)
 
       if (items.some((item) => item.state === "running")) {
         ensureTickTimer()
@@ -732,8 +1285,12 @@ export default plugin.defineWindow((ctx) => {
         now,
         expanded: uiState.expanded,
         formatModel: formatModelLabel,
-        onChangeSort: (nextSort) => updatePrefs({ sort: nextSort }),
+        onChangeSort: (nextSort) => {
+          summaryQueue.resetVisibilityFailures()
+          updatePrefs({ sort: nextSort })
+        },
         onToggleRow: (id) => {
+          summaryQueue.resetVisibilityFailures()
           const next = uiState.expanded[id] !== true
           uiState.expanded = { ...uiState.expanded, [id]: next }
           uiChanged.Fire()
@@ -742,6 +1299,7 @@ export default plugin.defineWindow((ctx) => {
           }
         },
         onToggleAll: (expand) => {
+          summaryQueue.resetVisibilityFailures()
           const next: Record<string, boolean> = { ...uiState.expanded }
           for (const item of visible) {
             next[item.id] = expand
@@ -750,6 +1308,7 @@ export default plugin.defineWindow((ctx) => {
           uiChanged.Fire()
         },
         onToggleShowAll: (showAll) => {
+          summaryQueue.resetVisibilityFailures()
           uiState.showAllFinished = showAll
           uiChanged.Fire()
         },
@@ -762,6 +1321,15 @@ export default plugin.defineWindow((ctx) => {
   // Subscribe to host & server reactivity ---------------------------------------------------------
 
   prefsStore.Changed.Connect(() => {
+    if (!getPrefs().summarizeFinished) {
+      summaryQueue.clearPending()
+    }
+    dataChanged.Fire()
+  })
+
+  summariesStore.Changed.Connect(() => {
+    if (writingSummariesStore) return
+    reloadSummaryCacheFromStore()
     dataChanged.Fire()
   })
 
@@ -770,10 +1338,14 @@ export default plugin.defineWindow((ctx) => {
   })
 
   Models.Changed.Connect(() => {
+    catalogByScope.clear()
     uiChanged.Fire()
   })
 
   Sessions.RoutedChanged.Connect((session) => {
+    clearPopoverState()
+    summaryQueue.clearPending()
+    summaryQueue.resetVisibilityFailures()
     if (session) {
       const cache = getCache(session.serverId)
       cache.syncedChildren.delete(session.id)
@@ -801,6 +1373,7 @@ export default plugin.defineWindow((ctx) => {
         cache.active.add(session.id)
         cache.activeRevision += 1
       }
+      summaryQueue.removeSession(session.serverId, session.id)
     } else {
       if (wasActive) {
         cache.active.delete(session.id)
@@ -848,6 +1421,7 @@ export default plugin.defineWindow((ctx) => {
 
   Server.Connected.Connect((connected) => {
     if (!connected) return
+    catalogByScope.clear()
     for (const cache of caches.values()) {
       cache.activeLoaded = false
       cache.syncedChildren.clear()
@@ -988,6 +1562,7 @@ export default plugin.defineWindow((ctx) => {
         if (!sessionId) return
         cache.activeRevision += 1
         cache.active.add(sessionId)
+        summaryQueue.removeSession(serverId, sessionId)
         const existing = cache.sessions.get(sessionId)
         if (existing) {
           cache.sessions.set(sessionId, {
@@ -1050,6 +1625,7 @@ export default plugin.defineWindow((ctx) => {
         const statusType = asString(statusObj?.type)
         if (statusType === "busy" || statusType === "retry") {
           cache.active.add(sessionId)
+          summaryQueue.removeSession(serverId, sessionId)
         } else if (statusType === "idle") {
           cache.active.delete(sessionId)
           if (cache.knownSubagentIds.has(sessionId)) {
@@ -1095,13 +1671,16 @@ export default plugin.defineWindow((ctx) => {
   // Seed initial sync for currently open / routed sessions on startup -----------------------------
   syncOpenSessions()
 
-  // Cleanup timers on reload / disable / window close ---------------------------------------------
+  // Cleanup timers and pending summary tasks on reload / disable / window close -----------------
   ctx.Disposing.Connect(() => {
     disposed = true
+    clearPopoverState()
     if (tickTimer != null) {
       clearInterval(tickTimer)
       tickTimer = null
     }
+    summaryQueue.dispose()
+    catalogInflight.clear()
     for (const cache of caches.values()) {
       for (const timerId of cache.messageTimers.values()) clearTimeout(timerId)
       for (const timerId of cache.childrenTimers.values()) clearTimeout(timerId)
@@ -1127,9 +1706,17 @@ export default plugin.defineWindow((ctx) => {
       icon: "task",
     },
     onFocus: (props) => {
+      summaryQueue.resetVisibilityFailures()
       const serverId = resolveServerId(props.sessionId)
       fetchActive(serverId)
       fetchChildren(serverId, props.sessionId, 0)
+    },
+    onClose: (props) => {
+      const serverId = resolveServerId(props.sessionId)
+      const active = getActivePreviewRoot()
+      if (!active || active.serverId !== serverId || active.sessionId !== props.sessionId) {
+        summaryQueue.clearPending()
+      }
     },
     render: (view, props) => {
       const serverId = resolveServerId(props.sessionId)
@@ -1181,10 +1768,13 @@ export default plugin.defineWindow((ctx) => {
         sessionId: props.sessionId,
         mode: "popover",
         onPinPanel: () => {
+          summaryQueue.resetVisibilityFailures()
+          clearPopoverState()
           Layout.OpenPanel(PANEL_TAB_ID, { sessionId: props.sessionId })
           Popover.Close()
         },
         onOpenSession: (childId) => {
+          clearPopoverState()
           Tabs.Open({ server: serverId, sessionId: childId, focus: true })
           Popover.Close()
         },
@@ -1252,6 +1842,12 @@ export default plugin.defineWindow((ctx) => {
         description: I18n.T("settings.sort.description"),
         keywords: "subagent sort order newest oldest status duration",
       },
+      {
+        id: "subagent-preview-summarize",
+        title: I18n.T("settings.summarize.title"),
+        description: I18n.T("settings.summarize.description"),
+        keywords: "subagent summary summarize fast model finished completed",
+      },
     ],
     render: (view) => {
       const prefs = getPrefs()
@@ -1307,6 +1903,18 @@ export default plugin.defineWindow((ctx) => {
               onChange: view.Handler((ev) => {
                 if (isSubagentSort(ev.value)) updatePrefs({ sort: ev.value })
               }),
+            }),
+          ),
+          ui.settingsRow(
+            {
+              id: "subagent-preview-summarize",
+              title: I18n.T("settings.summarize.title"),
+              description: I18n.T("settings.summarize.description"),
+            },
+            ui.switch({
+              label: I18n.T("settings.summarize.title"),
+              checked: prefs.summarizeFinished,
+              onChange: view.Handler((ev) => updatePrefs({ summarizeFinished: ev.checked === true })),
             }),
           ),
         ]),

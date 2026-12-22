@@ -85,7 +85,7 @@ const ROW_TRIGGER: UiBoxProps = Object.freeze({
   grow: 1,
   minW: 0,
   shrink: true,
-  align: "center",
+  align: "start",
   gap: 6,
   px: 8,
   py: 6,
@@ -105,7 +105,7 @@ const MAIN_COL: UiBoxProps = Object.freeze({
 
 const TOP_LINE_ROW: UiBoxProps = Object.freeze({
   w: "full",
-  align: "center",
+  align: "start",
   gap: 5,
 })
 
@@ -151,7 +151,10 @@ const ITEM_TITLE_TEXT: UiTextProps = Object.freeze({
   size: 12,
   weight: "medium",
   color: "text-strong",
-  truncate: true,
+  lineHeight: 16,
+  wrap: true,
+  maxLines: 2,
+  grow: 1,
   shrink: true,
 })
 
@@ -161,11 +164,21 @@ const DATE_TEXT: UiTextProps = Object.freeze({
   tabular: true,
 })
 
-const ACTIVITY_TEXT: UiTextProps = Object.freeze({
+const ACTIVITY_PROSE_TEXT: UiTextProps = Object.freeze({
   size: 11,
+  lineHeight: 15,
+  color: "text-weak",
+  wrap: true,
+  maxLines: 2,
+})
+
+const ACTIVITY_CODE_TEXT: UiTextProps = Object.freeze({
+  size: 11,
+  lineHeight: 15,
   color: "text-weak",
   mono: true,
-  truncate: true,
+  wrap: true,
+  maxLines: 2,
 })
 
 const DURATION_TEXT: UiTextProps = Object.freeze({
@@ -377,6 +390,8 @@ export function renderSubagentList(input: RenderSubagentListInput): UiNode {
       const ts = subagentTimestamp(item)
       const modelLabel = formatModel ? formatModel(item) : item.model
       const indent = item.depth > 0 ? Math.min(item.depth, 3) * 12 : undefined
+      const activityTextProps =
+        item.preview.activityKind === "code" ? ACTIVITY_CODE_TEXT : ACTIVITY_PROSE_TEXT
 
       const headerTrigger = ui.row(
         ROW_TRIGGER,
@@ -386,8 +401,12 @@ export function renderSubagentList(input: RenderSubagentListInput): UiNode {
           onPress: view.Handler(() => onToggleRow(item.id)),
         },
         [
-          ui.icon(rowExpanded ? "chevron-down" : "chevron-right", { size: 13, color: "icon-weak" }),
-          ui.icon(status.name, { size: 13, color: status.color }),
+          ui.icon(rowExpanded ? "chevron-down" : "chevron-right", {
+            size: 13,
+            color: "icon-weak",
+            mt: 2,
+          }),
+          ui.icon(status.name, { size: 13, color: status.color, mt: 2 }),
           ui.col(MAIN_COL, [
             ui.row(TOP_LINE_ROW, [
               ui.text(item.title, ITEM_TITLE_TEXT, { help: item.title }),
@@ -395,7 +414,9 @@ export function renderSubagentList(input: RenderSubagentListInput): UiNode {
             ]),
             ts != null ? ui.text(i18n.Date(ts, "monthDayTime"), DATE_TEXT) : null,
             !rowExpanded && item.preview.currentActivity
-              ? ui.text(item.preview.currentActivity, ACTIVITY_TEXT)
+              ? ui.text(item.preview.currentActivity, activityTextProps, {
+                  help: item.preview.currentActivity,
+                })
               : null,
           ]),
           item.startedAt != null
@@ -456,7 +477,11 @@ export function renderSubagentList(input: RenderSubagentListInput): UiNode {
                 [ui.text(item.preview.latestText, OUTPUT_TEXT)],
               )
             : null,
-          !hasBodyDetail ? ui.text(item.preview.currentActivity, ACTIVITY_TEXT) : null,
+          !hasBodyDetail && item.preview.currentActivity
+            ? ui.text(item.preview.currentActivity, activityTextProps, {
+                help: item.preview.currentActivity,
+              })
+            : null,
           ui.row(FOOTER_ROW, [
             ui.text(footerMeta, FOOTER_META_TEXT, { help: modelLabel ? `${toolsLabel} · ${modelLabel}` : undefined }),
             ui.button({

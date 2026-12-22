@@ -8,6 +8,8 @@
   "settings.single.description": "Show the preview pill even when only one subagent exists in the session (off by default; shows when 2 or more exist)",
   "settings.sort.title": "Sort order",
   "settings.sort.description": "Order for finished subagents in the popover and side panel (running subagents always appear first)",
+  "settings.summarize.title": "Summarize finished subagents",
+  "settings.summarize.description": "Use a fast model to write a one-line summary for finished subagents",
   "panel.title": "Subagents",
   "panel.description": "Inspect parallel subagents and their live tool activity",
   "command.togglePanel": "Toggle subagent preview panel",

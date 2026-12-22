@@ -376,22 +376,117 @@ function stripJsComments(code: string): string {
 const BOILERPLATE_LINE_RE =
   /^(?:["']use strict["'];?|[{}()[\];,]+|try\s*\{?|(?:async\s*)?\(\s*\)\s*=>\s*\{?)$/
 
+function isIdentStart(ch: string): boolean {
+  return /[A-Za-z_$]/.test(ch)
+}
+
+function isIdentPart(ch: string): boolean {
+  return /[\w$]/.test(ch)
+}
+
+function findCodeModeToolCall(stripped: string): string | undefined {
+  let partialFallback: string | undefined
+  let i = 0
+
+  while (i < stripped.length) {
+    const ch = stripped[i]
+
+    // Skip string literals so quoted tool references cannot match.
+    if (ch === '"' || ch === "'" || ch === "`") {
+      const quote = ch
+      i += 1
+      while (i < stripped.length) {
+        const c = stripped[i]
+        i += 1
+        if (c === "\\" && i < stripped.length) {
+          i += 1
+          continue
+        }
+        if (c === quote) break
+      }
+      continue
+    }
+
+    if (isIdentStart(ch)) {
+      let prevIdx = i - 1
+      while (prevIdx >= 0 && /\s/.test(stripped[prevIdx])) prevIdx -= 1
+
+      const start = i
+      while (i < stripped.length && isIdentPart(stripped[i])) i += 1
+      const ident = stripped.slice(start, i)
+
+      if (ident !== "tools" || (prevIdx >= 0 && stripped[prevIdx] === ".")) continue
+
+      const segments: string[] = ["tools"]
+      let pos = i
+
+      while (pos < stripped.length) {
+        let next = pos
+        while (next < stripped.length && /\s/.test(stripped[next])) next += 1
+        if (stripped[next] === ".") {
+          next += 1
+          while (next < stripped.length && /\s/.test(stripped[next])) next += 1
+          if (next < stripped.length && isIdentStart(stripped[next])) {
+            const segStart = next
+            while (next < stripped.length && isIdentPart(stripped[next])) next += 1
+            segments.push(stripped.slice(segStart, next))
+            pos = next
+            continue
+          }
+          break
+        }
+        if (stripped[next] === "[") {
+          next += 1
+          while (next < stripped.length && /\s/.test(stripped[next])) next += 1
+          const q = stripped[next]
+          if (q === '"' || q === "'") {
+            next += 1
+            const segStart = next
+            while (next < stripped.length && stripped[next] !== q) {
+              if (stripped[next] === "\\" && next + 1 < stripped.length) next += 2
+              else next += 1
+            }
+            if (next < stripped.length && stripped[next] === q) {
+              const seg = stripped.slice(segStart, next)
+              next += 1
+              while (next < stripped.length && /\s/.test(stripped[next])) next += 1
+              if (stripped[next] === "]" && seg) {
+                segments.push(seg)
+                pos = next + 1
+                continue
+              }
+            }
+          }
+          break
+        }
+        break
+      }
+
+      i = pos
+      if (segments.length < 2) continue
+
+      let after = pos
+      while (after < stripped.length && /\s/.test(stripped[after])) after += 1
+      if (stripped[after] === "(") {
+        return segments.join(".")
+      }
+      if (after >= stripped.length && segments.length >= 3) {
+        partialFallback = segments.join(".")
+      }
+      continue
+    }
+
+    i += 1
+  }
+
+  return partialFallback
+}
+
 function extractCodeModeTarget(code: string): string | undefined {
   const stripped = stripJsComments(code)
 
-  const toolCallMatch = stripped.match(
-    /\btools((?:\.[A-Za-z_$][\w$]*|\[\s*["'][^"']+["']\s*\])+)/,
-  )
-  if (toolCallMatch) {
-    const segments: string[] = ["tools"]
-    const segRe = /\.([A-Za-z_$][\w$]*)|\[\s*["']([^"']+)["']\s*\]/g
-    let match: RegExpExecArray | null
-    while ((match = segRe.exec(toolCallMatch[1])) !== null) {
-      const segment = match[1] ?? match[2]
-      if (segment) segments.push(segment)
-    }
-    if (segments.length > 1) return segments.join(".")
-  }
+  const toolCall = findCodeModeToolCall(stripped)
+  if (toolCall) return toolCall
 
   for (const rawLine of stripped.split(/\r?\n/)) {
     const line = rawLine.trim()
@@ -654,8 +749,6 @@ export function extractLeadSummary(raw: string): string | undefined {
   let inFence = false
 
   let shortFallback: string | undefined
-  let headingFallback: string | undefined
-  let anyFallback: string | undefined
 
   for (const rawLine of lines) {
     const trimmed = rawLine.trim()
@@ -668,14 +761,10 @@ export function extractLeadSummary(raw: string): string | undefined {
     if (inFence) continue
     if (SEPARATOR_LINE_RE.test(trimmed) || TABLE_DIVIDER_RE.test(trimmed)) continue
 
-    const isHeading = /^#{1,6}\s+/.test(trimmed)
+    if (/^#{1,6}\s+/.test(trimmed)) continue
+
     const cleaned = stripMarkdownLine(trimmed)
     if (!cleaned) continue
-
-    if (isHeading) {
-      if (!headingFallback) headingFallback = cleaned
-      continue
-    }
 
     if (
       METADATA_LINE_RE.test(cleaned) ||
@@ -683,7 +772,6 @@ export function extractLeadSummary(raw: string): string | undefined {
       BARE_URL_RE.test(cleaned) ||
       isLabelOnlyLine(cleaned)
     ) {
-      if (!anyFallback) anyFallback = cleaned
       continue
     }
 
@@ -695,8 +783,7 @@ export function extractLeadSummary(raw: string): string | undefined {
     if (!shortFallback) shortFallback = cleaned
   }
 
-  const chosen = shortFallback ?? headingFallback ?? anyFallback
-  return chosen ? truncate(chosen, MAX_ACTIVITY_CHARS) : undefined
+  return shortFallback ? truncate(shortFallback, MAX_ACTIVITY_CHARS) : undefined
 }
 
 function isAssistantMessage(msg: SubagentMessageInfo): msg is SubagentMessageAssistant {

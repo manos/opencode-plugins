@@ -174,6 +174,30 @@ describe("formatToolActivity", () => {
       text: "Running tools.linear.search-issues",
       kind: "code",
     })
+    expect(
+      formatToolActivity("execute", {
+        code: "const api = tools.linear; await tools.slack.search({})",
+      }),
+    ).toEqual({
+      text: "Running tools.slack.search",
+      kind: "code",
+    })
+    expect(
+      formatToolActivity("execute", {
+        code: 'const note = "tools.fake.call()"; await tools.slack.post({})',
+      }),
+    ).toEqual({
+      text: "Running tools.slack.post",
+      kind: "code",
+    })
+    expect(
+      formatToolActivity("execute", {
+        code: 'await tools.generate_image({ prompt: "logo" })',
+      }),
+    ).toEqual({
+      text: "Running tools.generate_image",
+      kind: "code",
+    })
   })
 
   test("extracts known targets from partial streaming JSON strings without throwing", () => {
@@ -190,6 +214,12 @@ describe("formatToolActivity", () => {
         "execute",
         '{"code":"// search\\nconst x = await tools.linear.search({ query: \\"hi',
       ),
+    ).toEqual({
+      text: "Running tools.linear.search",
+      kind: "code",
+    })
+    expect(
+      formatToolActivity("execute", '{"code":"await tools.linear.search'),
     ).toEqual({
       text: "Running tools.linear.search",
       kind: "code",
@@ -256,7 +286,16 @@ describe("extractLeadSummary", () => {
     )
 
     expect(extractLeadSummary("Done.")).toBe("Done.")
+    expect(extractLeadSummary("# Summary\nDone.\nConfidence: 9/10")).toBe("Done.")
     expect(extractLeadSummary("   \n---\n   ")).toBeUndefined()
+  })
+
+  test("returns undefined when response contains only excluded headings, metadata, or raw paths", () => {
+    expect(extractLeadSummary("# Summary\nConfidence: 9/10")).toBeUndefined()
+    expect(extractLeadSummary("- `/Users/charlie/work/foo.ts`")).toBeUndefined()
+    expect(
+      extractLeadSummary("## Files\n- `/Users/charlie/work/foo.ts`\n**Validation:** passed"),
+    ).toBeUndefined()
   })
 })
 
@@ -502,6 +541,45 @@ describe("extractSubagentPreview", () => {
     const preview = extractSubagentPreview(messages, "done")
     expect(preview.currentActivity).toBe("Found two unused handlers in the router.")
     expect(preview.activityKind).toBe("prose")
+  })
+
+  test("falls through to tool or state defaults when text contains only excluded headings, paths, or metadata", () => {
+    const excludedOnly: SessionMessageInfo[] = [
+      {
+        id: "msg_1",
+        type: "assistant",
+        agent: "explore",
+        model: { providerID: "openai", modelID: "gpt-6" } as never,
+        time: { created: 1_000, completed: 2_000 },
+        content: [{ type: "text", text: "# Summary\n- `/Users/charlie/work/foo.ts`\nConfidence: 9/10" }],
+      },
+    ]
+
+    expect(extractSubagentPreview(excludedOnly, "done").currentActivity).toBe("Completed")
+    expect(extractSubagentPreview(excludedOnly, "interrupted").currentActivity).toBe("Stopped")
+    expect(extractSubagentPreview(excludedOnly, "running").currentActivity).toBe("Starting…")
+
+    const withPriorTool: SessionMessageInfo[] = [
+      {
+        id: "msg_1",
+        type: "assistant",
+        agent: "explore",
+        model: { providerID: "openai", modelID: "gpt-6" } as never,
+        time: { created: 1_000, completed: 2_000 },
+        content: [
+          {
+            type: "tool",
+            id: "t1",
+            name: "read",
+            state: { status: "completed", input: { path: "/repo/src/a.ts" }, content: [{ type: "text", text: "ok" }] },
+            time: { created: 1_100, completed: 1_200 },
+          },
+          { type: "text", text: "# Summary\nConfidence: 9/10" },
+        ],
+      },
+    ]
+
+    expect(extractSubagentPreview(withPriorTool, "done").currentActivity).toBe("Last: Reading src/a.ts")
   })
 
   test("surfaces assistant error message on failed runs even without a summary", () => {

@@ -1,5 +1,7 @@
 import {
   formatToolSummary,
+  SEPARATOR_LINE_RE,
+  stripInlineMarkdown,
   type SubagentMessageAssistant,
   type SubagentMessageInfo,
 } from "./subagents"
@@ -49,12 +51,18 @@ const MAX_TOTAL_PROMPT_CHARS = 4_000
 const MAX_SUMMARY_OUTPUT_CHARS = 140
 const DEFAULT_MAX_CACHE_ENTRIES = 200
 
-function isEligibleTextModel(model: SummaryCatalogModel): boolean {
+const NON_CHAT_MODEL_RE =
+  /(?:^|[^a-z])(?:embeddings?|tts|whisper|audio|image|video|moderation|rerank(?:er)?|transcribe|realtime|speech)(?:$|[^a-z])/i
+
+function isEligibleSummaryModel(model: SummaryCatalogModel): boolean {
   if (!model.providerID || !model.id) return false
   if (model.enabled === false) return false
   if (model.status && model.status !== "active") return false
   if (model.capabilities?.output && !model.capabilities.output.includes("text")) return false
   if (model.capabilities?.input && !model.capabilities.input.includes("text")) return false
+  if (NON_CHAT_MODEL_RE.test(model.id) || (model.name && NON_CHAT_MODEL_RE.test(model.name))) {
+    return false
+  }
   return true
 }
 
@@ -101,7 +109,7 @@ export function pickFastSummaryModel(
   catalog: readonly SummaryCatalogModel[],
   preferredProviderID?: string,
 ): SummaryModelRef | null {
-  const eligible = catalog.filter(isEligibleTextModel)
+  const eligible = catalog.filter(isEligibleSummaryModel)
   if (eligible.length === 0) return null
 
   const sameProvider = preferredProviderID
@@ -326,23 +334,9 @@ export function buildFinishedSummaryPrompt(input: {
   return truncateHeadTail(prompt, MAX_TOTAL_PROMPT_CHARS)
 }
 
-const SEPARATOR_LINE_RE = /^(?:[-*_]\s*){3,}$/
 const BARE_LABEL_LINE_RE = /^(?:summary|result|outcome|takeaway|tl;dr|tldr)\s*:?$/i
 const LEADING_PREFIX_RE = /^(?:summary|result|outcome|takeaway|tl;dr|tldr)\s*:\s*/i
 const LEADING_LIST_RE = /^(?:[-*+•](?:\s+(?:\[[ xX]\](?:\s+|$))?|$)|\d+[.)](?:\s+|$))/
-
-function stripInlineMarkdown(text: string): string {
-  return text
-    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
-    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
-    .replace(/`([^`]*)`/g, "$1")
-    .replace(/\*\*([^*]+)\*\*/g, "$1")
-    .replace(/__([^_]+)__/g, "$1")
-    .replace(/~~([^~]+)~~/g, "$1")
-    .replace(/(^|[^\w*])\*([^*\n]+)\*(?=$|[^\w*])/g, "$1$2")
-    .replace(/(^|[^\w])_([^_\n]+)_(?=$|[^\w])/g, "$1$2")
-    .replace(/^\*+|\*+$/g, "")
-}
 
 function unwrapOuterQuotes(text: string): string {
   const pairs: readonly [string, string][] = [
@@ -354,7 +348,11 @@ function unwrapOuterQuotes(text: string): string {
   ]
   for (const [open, close] of pairs) {
     if (text.length >= 2 && text.startsWith(open) && text.endsWith(close)) {
-      return text.slice(open.length, text.length - close.length).trim()
+      const inner = text.slice(open.length, text.length - close.length)
+      if (!inner.includes(open) && !inner.includes(close)) {
+        return inner.trim()
+      }
+      return text
     }
   }
   return text
@@ -382,16 +380,31 @@ export function parseFinishedSummary(raw: string): string | null {
     text = fenceMatch[1].trim()
   }
 
-  if (text.startsWith("{") && text.endsWith("}")) {
+  if (
+    (text.startsWith("{") && text.endsWith("}")) ||
+    (text.startsWith("[") && text.endsWith("]"))
+  ) {
+    let parsedJson: unknown
+    let isJson = false
     try {
-      const parsed = JSON.parse(text) as { summary?: unknown; result?: unknown; text?: unknown }
-      const candidate = parsed.summary ?? parsed.result ?? parsed.text
-      if (candidate === null) return null
-      if (typeof candidate === "string") {
-        text = candidate.trim()
-      }
+      parsedJson = JSON.parse(text)
+      isJson = true
     } catch {
       // Keep raw text when not valid JSON
+    }
+    if (isJson && parsedJson !== null && typeof parsedJson === "object") {
+      if (Array.isArray(parsedJson)) return null
+      const record = parsedJson as Record<string, unknown>
+      const candidate =
+        typeof record.summary === "string" && record.summary.trim().length > 0
+          ? record.summary
+          : typeof record.result === "string" && record.result.trim().length > 0
+            ? record.result
+            : typeof record.text === "string" && record.text.trim().length > 0
+              ? record.text
+              : null
+      if (candidate === null) return null
+      text = candidate.trim()
     }
   }
 
@@ -512,6 +525,7 @@ export interface SummaryQueueTaskHandle {
 export interface SummaryQueueOptions {
   readonly maxConcurrent?: number
   readonly maxAttempted?: number
+  readonly maxVisibilityFailures?: number
   readonly isEligible: (job: SummaryQueueJob) => boolean
   readonly canPersist?: (job: SummaryQueueJob) => boolean
   readonly confirmVisible?: (job: SummaryQueueJob) => Promise<boolean>
@@ -532,6 +546,7 @@ export interface SummaryQueue {
   enqueue(job: SummaryQueueJob): boolean
   drain(): void
   clearPending(): void
+  resetVisibilityFailures(): void
   removeSession(
     serverId: string,
     sessionId: string,
@@ -549,6 +564,7 @@ interface QueuedSummaryEntry {
 
 const DEFAULT_MAX_CONCURRENT_SUMMARIES = 2
 const DEFAULT_MAX_ATTEMPTED_SUMMARIES = 500
+const DEFAULT_MAX_VISIBILITY_FAILURES = 2
 
 function summaryDedupKey(job: Pick<SummaryQueueJob, "serverId" | "sessionId" | "anchor">): string {
   return `${job.serverId}\n${job.sessionId}\n${job.anchor}`
@@ -557,9 +573,14 @@ function summaryDedupKey(job: Pick<SummaryQueueJob, "serverId" | "sessionId" | "
 export function createSummaryQueue(options: SummaryQueueOptions): SummaryQueue {
   const maxConcurrent = Math.max(1, Math.floor(options.maxConcurrent ?? DEFAULT_MAX_CONCURRENT_SUMMARIES))
   const maxAttempted = Math.max(1, Math.floor(options.maxAttempted ?? DEFAULT_MAX_ATTEMPTED_SUMMARIES))
+  const maxVisibilityFailures = Math.max(
+    1,
+    Math.floor(options.maxVisibilityFailures ?? DEFAULT_MAX_VISIBILITY_FAILURES),
+  )
 
   const inflight = new Set<string>()
   const attempted = new Set<string>()
+  const visibilityFailures = new Map<string, number>()
   const queued = new Set<string>()
   const pending: QueuedSummaryEntry[] = []
   const activeHandles = new Set<SummaryQueueTaskHandle>()
@@ -567,6 +588,7 @@ export function createSummaryQueue(options: SummaryQueueOptions): SummaryQueue {
   let disposed = false
 
   function recordAttempted(dedupKey: string): void {
+    visibilityFailures.delete(dedupKey)
     if (attempted.has(dedupKey)) return
     if (attempted.size >= maxAttempted) {
       const oldest = attempted.values().next().value
@@ -575,6 +597,28 @@ export function createSummaryQueue(options: SummaryQueueOptions): SummaryQueue {
       }
     }
     attempted.add(dedupKey)
+  }
+
+  function recordVisibilityFailure(dedupKey: string): boolean {
+    const next = (visibilityFailures.get(dedupKey) ?? 0) + 1
+    if (next >= maxVisibilityFailures) {
+      visibilityFailures.delete(dedupKey)
+      return true
+    }
+    if (visibilityFailures.has(dedupKey)) {
+      visibilityFailures.delete(dedupKey)
+    } else if (visibilityFailures.size >= maxAttempted) {
+      const oldest = visibilityFailures.keys().next().value
+      if (oldest !== undefined) {
+        visibilityFailures.delete(oldest)
+      }
+    }
+    visibilityFailures.set(dedupKey, next)
+    return false
+  }
+
+  function resetVisibilityFailures(): void {
+    visibilityFailures.clear()
   }
 
   function clearPending(): void {
@@ -600,6 +644,11 @@ export function createSummaryQueue(options: SummaryQueueOptions): SummaryQueue {
           attempted.delete(key)
         }
       }
+      for (const key of visibilityFailures.keys()) {
+        if (key.startsWith(prefix)) {
+          visibilityFailures.delete(key)
+        }
+      }
     }
   }
 
@@ -617,12 +666,16 @@ export function createSummaryQueue(options: SummaryQueueOptions): SummaryQueue {
 
         if (options.confirmVisible) {
           const visibleAtStart = await options.confirmVisible(job)
-          if (
-            disposed ||
-            !visibleAtStart ||
-            !options.isEligible(job) ||
-            options.hasCachedSummary(job)
-          ) {
+          if (disposed || options.hasCachedSummary(job)) {
+            return
+          }
+          if (!visibleAtStart) {
+            if (recordVisibilityFailure(dedupKey)) {
+              markAttempted = true
+            }
+            return
+          }
+          if (!options.isEligible(job)) {
             return
           }
         }
@@ -651,15 +704,21 @@ export function createSummaryQueue(options: SummaryQueueOptions): SummaryQueue {
         }
         if (options.confirmVisible) {
           const visibleBeforeGenerate = await options.confirmVisible(job)
-          if (
-            disposed ||
-            !visibleBeforeGenerate ||
-            !options.isEligible(job) ||
-            options.hasCachedSummary(job)
-          ) {
+          if (disposed || options.hasCachedSummary(job)) {
+            return
+          }
+          if (!visibleBeforeGenerate) {
+            if (recordVisibilityFailure(dedupKey)) {
+              markAttempted = true
+            }
+            return
+          }
+          if (!options.isEligible(job)) {
             return
           }
         }
+
+        visibilityFailures.delete(dedupKey)
 
         const preferredProviderID =
           options.getPreferredProviderId?.(job) ?? job.preferredProviderID
@@ -751,6 +810,7 @@ export function createSummaryQueue(options: SummaryQueueOptions): SummaryQueue {
     disposed = true
     clearPending()
     inflight.clear()
+    visibilityFailures.clear()
     for (const handle of activeHandles) {
       handle.cancel()
     }
@@ -761,6 +821,7 @@ export function createSummaryQueue(options: SummaryQueueOptions): SummaryQueue {
     enqueue,
     drain,
     clearPending,
+    resetVisibilityFailures,
     removeSession,
     dispose,
     get pendingCount() {

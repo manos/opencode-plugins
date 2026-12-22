@@ -676,15 +676,21 @@ function tailText(raw: string): string | undefined {
   return truncated ? `…${joined}` : joined
 }
 
-function stripInlineMarkdown(text: string): string {
-  return text
+const MAX_MARKDOWN_STRIP_CHARS = 2_000
+
+export const SEPARATOR_LINE_RE = /^(?:[-*_]\s*){3,}$/
+
+export function stripInlineMarkdown(text: string): string {
+  const bounded =
+    text.length > MAX_MARKDOWN_STRIP_CHARS ? text.slice(0, MAX_MARKDOWN_STRIP_CHARS) : text
+  return bounded
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
     .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
     .replace(/`([^`]*)`/g, "$1")
-    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/(^|[^/])\*\*([^\s*\n](?:[^*\n]*[^\s*\n])?)\*\*(?=[^/]|$)/g, "$1$2")
     .replace(/__([^_]+)__/g, "$1")
     .replace(/~~([^~]+)~~/g, "$1")
-    .replace(/(^|[^\w*])\*([^*\n]+)\*(?=$|[^\w*])/g, "$1$2")
+    .replace(/(^|[^\w*/])\*([^\s*\n](?:[^*\n]*[^\s*\n])?)\*(?=$|[^\w*./])/g, "$1$2")
     .replace(/(^|[^\w])_([^_\n]+)_(?=$|[^\w])/g, "$1$2")
     .replace(/^\*+|\*+$/g, "")
     .replace(/\s+/g, " ")
@@ -729,7 +735,6 @@ export function extractReasoningActivity(raw: string): string | undefined {
   return chosen ? truncate(chosen, MAX_ACTIVITY_CHARS) : undefined
 }
 
-const SEPARATOR_LINE_RE = /^(?:[-*_]\s*){3,}$/
 const TABLE_DIVIDER_RE = /^\|?[\s:-]+(?:\|[\s:-]+)+\|?$/
 const FENCE_LINE_RE = /^(?:`{3,}|~{3,})/
 const METADATA_LINE_RE =

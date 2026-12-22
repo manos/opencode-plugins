@@ -67,10 +67,11 @@ const MESSAGE_FETCH_LIMIT = 40
 const CHILD_FETCH_LIMIT = 100
 const MESSAGE_POLL_FALLBACK_MS = 3_000
 const POPOVER_ACTIVE_WINDOW_MS = 2_500
-const POPOVER_PROBE_TIMEOUT_MS = 90
+const POPOVER_PROBE_TIMEOUT_MS = 250
 const MAX_CONCURRENT_SUMMARIES = 2
 const MAX_STORED_SUMMARIES = 100
 const MAX_ATTEMPTED_SUMMARIES = 500
+const MAX_VISIBILITY_FAILURES = 2
 const SUMMARY_REQUEST_TIMEOUT_SEC = 25
 
 const DEFAULT_PREFS: SubagentPrefs = {
@@ -726,6 +727,7 @@ export default plugin.defineWindow((ctx) => {
   const summaryQueue = createSummaryQueue({
     maxConcurrent: MAX_CONCURRENT_SUMMARIES,
     maxAttempted: MAX_ATTEMPTED_SUMMARIES,
+    maxVisibilityFailures: MAX_VISIBILITY_FAILURES,
     isEligible: isSummaryJobEligible,
     canPersist: canPersistSummaryJob,
     confirmVisible: confirmSummarySurfaceVisible,
@@ -1283,8 +1285,12 @@ export default plugin.defineWindow((ctx) => {
         now,
         expanded: uiState.expanded,
         formatModel: formatModelLabel,
-        onChangeSort: (nextSort) => updatePrefs({ sort: nextSort }),
+        onChangeSort: (nextSort) => {
+          summaryQueue.resetVisibilityFailures()
+          updatePrefs({ sort: nextSort })
+        },
         onToggleRow: (id) => {
+          summaryQueue.resetVisibilityFailures()
           const next = uiState.expanded[id] !== true
           uiState.expanded = { ...uiState.expanded, [id]: next }
           uiChanged.Fire()
@@ -1293,6 +1299,7 @@ export default plugin.defineWindow((ctx) => {
           }
         },
         onToggleAll: (expand) => {
+          summaryQueue.resetVisibilityFailures()
           const next: Record<string, boolean> = { ...uiState.expanded }
           for (const item of visible) {
             next[item.id] = expand
@@ -1301,6 +1308,7 @@ export default plugin.defineWindow((ctx) => {
           uiChanged.Fire()
         },
         onToggleShowAll: (showAll) => {
+          summaryQueue.resetVisibilityFailures()
           uiState.showAllFinished = showAll
           uiChanged.Fire()
         },
@@ -1337,6 +1345,7 @@ export default plugin.defineWindow((ctx) => {
   Sessions.RoutedChanged.Connect((session) => {
     clearPopoverState()
     summaryQueue.clearPending()
+    summaryQueue.resetVisibilityFailures()
     if (session) {
       const cache = getCache(session.serverId)
       cache.syncedChildren.delete(session.id)
@@ -1697,6 +1706,7 @@ export default plugin.defineWindow((ctx) => {
       icon: "task",
     },
     onFocus: (props) => {
+      summaryQueue.resetVisibilityFailures()
       const serverId = resolveServerId(props.sessionId)
       fetchActive(serverId)
       fetchChildren(serverId, props.sessionId, 0)
@@ -1758,6 +1768,7 @@ export default plugin.defineWindow((ctx) => {
         sessionId: props.sessionId,
         mode: "popover",
         onPinPanel: () => {
+          summaryQueue.resetVisibilityFailures()
           clearPopoverState()
           Layout.OpenPanel(PANEL_TAB_ID, { sessionId: props.sessionId })
           Popover.Close()

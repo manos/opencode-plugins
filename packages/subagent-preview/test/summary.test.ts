@@ -139,6 +139,35 @@ describe("pickFastSummaryModel", () => {
     })
   })
 
+  test("rejects non-chat utility models by ID or name even when capabilities metadata is omitted", () => {
+    const fallbackLikeCatalog: SummaryCatalogModel[] = [
+      { providerID: "openai", id: "gpt-5-mini-tts", name: "GPT-5 Mini TTS", enabled: true, status: "active" },
+      { providerID: "openai", id: "text-embedding-3-small", name: "Text Embedding 3 Small", enabled: true, status: "active" },
+      { providerID: "openai", id: "gpt-4o-mini-audio-preview", enabled: true, status: "active" },
+      { providerID: "openai", id: "gpt-4o-mini-transcribe", enabled: true, status: "active" },
+      { providerID: "openai", id: "gpt-4o-mini-realtime-preview", enabled: true, status: "active" },
+      { providerID: "openai", id: "whisper-1", enabled: true, status: "active" },
+      { providerID: "openai", id: "omni-moderation-latest", enabled: true, status: "active" },
+      { providerID: "openai", id: "gpt-image-1-mini", enabled: true, status: "active" },
+      { providerID: "google", id: "veo-video-fast", enabled: true, status: "active" },
+      { providerID: "cohere", id: "cohere-rerank-fast", enabled: true, status: "active" },
+      { providerID: "azure", id: "azure-speech-mini", enabled: true, status: "active" },
+      { providerID: "custom", id: "fast-helper", name: "Fast Speech Synth", enabled: true, status: "active" },
+    ]
+
+    expect(pickFastSummaryModel(fallbackLikeCatalog, "openai")).toBeNull()
+
+    const withChatModel: SummaryCatalogModel[] = [
+      ...fallbackLikeCatalog,
+      { providerID: "openai", id: "gpt-5-mini", name: "GPT-5 Mini", enabled: true, status: "active" },
+    ]
+
+    expect(pickFastSummaryModel(withChatModel, "openai")).toEqual({
+      providerID: "openai",
+      id: "gpt-5-mini",
+    })
+  })
+
   test("returns null when catalog is empty or has no eligible models", () => {
     expect(pickFastSummaryModel([])).toBeNull()
     expect(
@@ -392,6 +421,39 @@ describe("parseFinishedSummary", () => {
     expect(parseFinishedSummary('Summary: ""')).toBeNull()
     expect(parseFinishedSummary("-   ")).toBeNull()
     expect(parseFinishedSummary("---")).toBeNull()
+  })
+
+  test("handles JSON responses safely and returns null when no non-empty summary field exists", () => {
+    expect(parseFinishedSummary('{"summary":"Fixed the token refresh race."}')).toBe(
+      "Fixed the token refresh race.",
+    )
+    expect(parseFinishedSummary('{"result":"Updated retry tests."}')).toBe("Updated retry tests.")
+    expect(parseFinishedSummary('{"summary":null}')).toBeNull()
+    expect(parseFinishedSummary('{"result":null}')).toBeNull()
+    expect(parseFinishedSummary("{}")).toBeNull()
+    expect(parseFinishedSummary('{"text":""}')).toBeNull()
+    expect(parseFinishedSummary('{"other":"value"}')).toBeNull()
+    expect(parseFinishedSummary("[]")).toBeNull()
+    expect(parseFinishedSummary('["Fixed auth."]')).toBeNull()
+    expect(parseFinishedSummary('```json\n{"summary":null}\n```')).toBeNull()
+  })
+
+  test("preserves internal quotes, glob patterns, and handles pathological bracket lines", () => {
+    expect(parseFinishedSummary("'Fixed' the parser's handling of 'quotes'")).toBe(
+      "'Fixed' the parser's handling of 'quotes'",
+    )
+    expect(parseFinishedSummary('"Fixed" the "auth" bug')).toBe('"Fixed" the "auth" bug')
+    expect(parseFinishedSummary('"Fixed the parser\'s bug."')).toBe("Fixed the parser's bug.")
+    expect(parseFinishedSummary("Updated src/*.ts and test/*.ts files")).toBe(
+      "Updated src/*.ts and test/*.ts files",
+    )
+    expect(parseFinishedSummary("Fixed *critical* retry bug in src/*.ts")).toBe(
+      "Fixed critical retry bug in src/*.ts",
+    )
+    const pathological = "[".repeat(10_000)
+    const parsed = parseFinishedSummary(pathological)
+    expect(parsed).not.toBeNull()
+    expect(parsed!.length).toBeLessThanOrEqual(140)
   })
 })
 
@@ -980,5 +1042,63 @@ describe("createSummaryQueue", () => {
     gen3.resolve("Stale summary after resume.")
     await flushMicrotasks()
     expect(saved3).toEqual([])
+  })
+
+  test("caps repeated confirmVisible failures per dedup key to prevent probe retry loops", async () => {
+    const msgs = makeMessages("msg_1", "Audited retry logic.")
+    const job = makeJob("ses_1", msgs)
+    let confirmCalls = 0
+    let generateCalls = 0
+    let visible = false
+    const saved: string[] = []
+
+    const queue = createSummaryQueue({
+      maxConcurrent: 2,
+      maxVisibilityFailures: 2,
+      isEligible: () => true,
+      confirmVisible: async () => {
+        confirmCalls += 1
+        return visible
+      },
+      hasCachedSummary: () => saved.length > 0,
+      getMessages: () => msgs,
+      loadCatalog: async () => fastCatalog,
+      generate: async () => {
+        generateCalls += 1
+        return "Audited retry logic."
+      },
+      onSummary: (_j, text) => saved.push(text),
+    })
+
+    // First failure stays below cap so a single dismissal + reopen still works
+    expect(queue.enqueue(job)).toBe(true)
+    await flushMicrotasks()
+    expect(confirmCalls).toBe(1)
+    expect(generateCalls).toBe(0)
+
+    // Resetting visibility failures before the cap clears the partial failure count
+    queue.resetVisibilityFailures()
+    expect(queue.enqueue(job)).toBe(true)
+    await flushMicrotasks()
+    expect(confirmCalls).toBe(2)
+
+    // Second consecutive failure reaches cap (2) and marks dedup key as attempted
+    expect(queue.enqueue(job)).toBe(true)
+    await flushMicrotasks()
+    expect(confirmCalls).toBe(3)
+    expect(generateCalls).toBe(0)
+
+    // Further enqueues for the same dedup key are rejected immediately (loop broken)
+    expect(queue.enqueue(job)).toBe(false)
+    expect(confirmCalls).toBe(3)
+    expect(generateCalls).toBe(0)
+
+    // Clearing attempted state on explicit eviction allows summarizing again once visible
+    queue.removeSession("local", "ses_1", { clearAttempted: true })
+    visible = true
+    expect(queue.enqueue(job)).toBe(true)
+    await flushMicrotasks()
+    expect(generateCalls).toBe(1)
+    expect(saved).toEqual(["Audited retry logic."])
   })
 })

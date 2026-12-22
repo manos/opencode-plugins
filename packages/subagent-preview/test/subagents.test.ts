@@ -13,6 +13,7 @@ import {
   isSubagentSort,
   partitionVisibleSubagents,
   resolveInitialExpanded,
+  stripInlineMarkdown,
   subagentTimestamp,
   type BackgroundTask,
   type SubagentDataSource,
@@ -296,6 +297,19 @@ describe("extractLeadSummary", () => {
     expect(
       extractLeadSummary("## Files\n- `/Users/charlie/work/foo.ts`\n**Validation:** passed"),
     ).toBeUndefined()
+  })
+
+  test("preserves glob patterns while stripping valid emphasis and bounding pathological lines", () => {
+    expect(extractLeadSummary("Updated src/*.ts and test/*.ts files")).toBe(
+      "Updated src/*.ts and test/*.ts files",
+    )
+    expect(extractLeadSummary("Updated src/**/*.ts and test/**/*.ts files")).toBe(
+      "Updated src/**/*.ts and test/**/*.ts files",
+    )
+    expect(stripInlineMarkdown("Fixed *critical* issue in src/*.ts")).toBe(
+      "Fixed critical issue in src/*.ts",
+    )
+    expect(stripInlineMarkdown("[".repeat(10_000)).length).toBe(2_000)
   })
 })
 

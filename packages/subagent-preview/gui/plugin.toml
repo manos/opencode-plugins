@@ -13,6 +13,10 @@ license = "MIT"
 name = "prefs"
 scope = "global"
 
+[[stores]]
+name = "summaries"
+scope = "global"
+
 [[settings_search]]
 id = "subagent-preview-enabled"
 page = "general"
@@ -40,3 +44,10 @@ page = "general"
 title = "Default subagent sort order"
 description = "Choose how subagents are ordered in the preview popover and side panel (running subagents always stay first)"
 keywords = "subagent sort order newest oldest status duration"
+
+[[settings_search]]
+id = "subagent-preview-summarize"
+page = "general"
+title = "Summarize finished subagents"
+description = "Use a fast model to write a one-line summary for finished subagents"
+keywords = "subagent summary summarize fast model finished completed"

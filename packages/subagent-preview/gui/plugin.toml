@@ -1,7 +1,7 @@
 #:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
 id = "subagent-preview"
 name = "Subagent Preview"
-version = "0.2.1"
+version = "0.3.0"
 contract = "1.22"
 entry = "init.ts"
 description = "Collapsible live preview of parallel subagents above the composer and in a dockable side panel"

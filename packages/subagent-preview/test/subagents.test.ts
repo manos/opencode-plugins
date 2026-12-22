@@ -309,6 +309,9 @@ describe("extractLeadSummary", () => {
     expect(stripInlineMarkdown("Fixed *critical* issue in src/*.ts")).toBe(
       "Fixed critical issue in src/*.ts",
     )
+    expect(stripInlineMarkdown("This is *important*. Checked *.ts and *.js")).toBe(
+      "This is important. Checked *.ts and *.js",
+    )
     expect(stripInlineMarkdown("[".repeat(10_000)).length).toBe(2_000)
   })
 })

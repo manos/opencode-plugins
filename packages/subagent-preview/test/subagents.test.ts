@@ -14,6 +14,7 @@ import {
   type BackgroundTask,
   type SubagentDataSource,
 } from "../src/subagents"
+import { getSubagentListLayout } from "../gui/layout"
 
 function makeSession(overrides: Partial<SessionInfo> & { id: string }): SessionInfo {
   return {
@@ -637,5 +638,24 @@ describe("model metadata extraction", () => {
       model: "gemini-4-neon",
       providerId: "google",
     })
+  })
+})
+
+describe("getSubagentListLayout", () => {
+  test("popover mode avoids flex-grow/minH collapse inside auto-height popover root", () => {
+    const popover = getSubagentListLayout("popover")
+    expect(popover.root.h).toBeUndefined()
+    expect(popover.list.grow).toBeUndefined()
+    expect(popover.list.minH).toBeUndefined()
+    expect(popover.list.scrollY).toBe(true)
+    expect(popover.list.maxH).toBeGreaterThan(0)
+  })
+
+  test("panel mode fills the side panel height and scrolls the list column", () => {
+    const panel = getSubagentListLayout("panel")
+    expect(panel.root.h).toBe("full")
+    expect(panel.list.grow).toBe(1)
+    expect(panel.list.minH).toBe(0)
+    expect(panel.list.scrollY).toBe(true)
   })
 })

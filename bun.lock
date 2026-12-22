@@ -48,7 +48,7 @@
     },
     "packages/subagent-preview": {
       "name": "opencode-subagent-preview",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "dependencies": {
         "@opencode/plugin": "^2.6.4",
       },

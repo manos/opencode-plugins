@@ -52,6 +52,38 @@ describe("pickFastSummaryModel", () => {
     })
   })
 
+  test("prefers concrete fast models over -latest aliases even across different fast-model patterns", () => {
+    const crossPattern: SummaryCatalogModel[] = [
+      { providerID: "google", id: "gemini-flash-lite-latest", name: "Gemini Flash Lite Latest", enabled: true, status: "active" },
+      { providerID: "google", id: "gemini-2.5-flash", name: "Gemini 2.5 Flash", enabled: true, status: "active" },
+      { providerID: "openai", id: "gpt-5-nano-latest", name: "GPT-5 Nano Latest", enabled: true, status: "active" },
+      { providerID: "openai", id: "gpt-5-mini", name: "GPT-5 Mini", enabled: true, status: "active" },
+    ]
+
+    expect(pickFastSummaryModel(crossPattern, "google")).toEqual({
+      providerID: "google",
+      id: "gemini-2.5-flash",
+    })
+    expect(pickFastSummaryModel(crossPattern, "openai")).toEqual({
+      providerID: "openai",
+      id: "gpt-5-mini",
+    })
+
+    // Still falls back to a -latest fast model when no concrete fast model exists on that provider
+    expect(
+      pickFastSummaryModel(
+        [
+          { providerID: "google", id: "gemini-flash-lite-latest", enabled: true, status: "active" },
+          { providerID: "google", id: "gemini-2.5-pro", enabled: true, status: "active" },
+        ],
+        "google",
+      ),
+    ).toEqual({
+      providerID: "google",
+      id: "gemini-flash-lite-latest",
+    })
+  })
+
   test("skips disabled, non-active, and non-text models", () => {
     const mixed: SummaryCatalogModel[] = [
       { providerID: "google", id: "gemini-4-hydrogen", enabled: false, status: "active" },

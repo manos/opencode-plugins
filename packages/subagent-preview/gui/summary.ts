@@ -36,7 +36,7 @@ const FAST_MODEL_PATTERNS: readonly RegExp[] = [
   /gpt.*luna/i,
   /gpt.*nano/i,
   /gpt.*mini/i,
-  /haiku|flash|lite|mini|nano|small|fast/i,
+  /(?:^|[^a-z])(?:haiku|flash|lite|mini|nano|small|fast)(?:$|[^a-z])/i,
 ]
 
 const MAX_TITLE_CHARS = 160
@@ -58,25 +58,38 @@ function isEligibleTextModel(model: SummaryCatalogModel): boolean {
   return true
 }
 
+function isLatestAlias(id: string): boolean {
+  return /-latest$/i.test(id)
+}
+
 function rankConcreteFirst(models: readonly SummaryCatalogModel[]): SummaryCatalogModel[] {
   // Prefer concrete model IDs over "-latest" aliases, which some providers reject on generate.text
   return [...models].sort((a, b) => {
-    const aAlias = /-latest$/i.test(a.id) ? 1 : 0
-    const bAlias = /-latest$/i.test(b.id) ? 1 : 0
+    const aAlias = isLatestAlias(a.id) ? 1 : 0
+    const bAlias = isLatestAlias(b.id) ? 1 : 0
     if (aAlias !== bAlias) return aAlias - bAlias
     return b.id.localeCompare(a.id)
   })
 }
 
-function pickBestFast(models: readonly SummaryCatalogModel[]): SummaryModelRef | null {
-  const ranked = rankConcreteFirst(models)
+function matchFastPattern(models: readonly SummaryCatalogModel[]): SummaryModelRef | null {
   for (const pattern of FAST_MODEL_PATTERNS) {
-    const hit = ranked.find((m) => pattern.test(m.id) || pattern.test(m.name ?? ""))
+    const hit = models.find((m) => pattern.test(m.id) || pattern.test(m.name ?? ""))
     if (hit) {
       return { providerID: hit.providerID, id: hit.id }
     }
   }
   return null
+}
+
+function pickBestFast(models: readonly SummaryCatalogModel[]): SummaryModelRef | null {
+  const ranked = rankConcreteFirst(models)
+  const concrete = ranked.filter((m) => !isLatestAlias(m.id))
+  const concreteHit = matchFastPattern(concrete)
+  if (concreteHit) return concreteHit
+
+  const aliases = ranked.filter((m) => isLatestAlias(m.id))
+  return matchFastPattern(aliases)
 }
 
 /**

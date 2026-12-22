@@ -1,4 +1,5 @@
 import ui from "@opencode/ui"
+import { getSubagentListLayout } from "./layout"
 import {
   computeElapsedMs,
   formatDuration,
@@ -33,22 +34,6 @@ export interface RenderSubagentListInput {
   readonly onPinPanel?: () => void
 }
 
-const POPOVER_ROOT: UiBoxProps = Object.freeze({
-  w: "full",
-  maxH: 440,
-  gap: 6,
-  pad: 6,
-})
-
-const PANEL_ROOT: UiBoxProps = Object.freeze({
-  w: "full",
-  h: "full",
-  gap: 6,
-  px: 12,
-  py: 10,
-  fill: "bg-base",
-})
-
 const HEADER_ROW: UiBoxProps = Object.freeze({
   w: "full",
   align: "center",
@@ -71,14 +56,6 @@ const HEADING_ROW: UiBoxProps = Object.freeze({
 const ACTIONS_ROW: UiBoxProps = Object.freeze({
   align: "center",
   gap: 4,
-})
-
-const LIST_COL: UiBoxProps = Object.freeze({
-  w: "full",
-  grow: 1,
-  minH: 0,
-  gap: 6,
-  scrollY: true,
 })
 
 const EMPTY_COL: UiBoxProps = Object.freeze({
@@ -536,9 +513,11 @@ export function renderSubagentList(input: RenderSubagentListInput): UiNode {
     }
   }
 
-  return ui.col(mode === "popover" ? POPOVER_ROOT : PANEL_ROOT, [
+  const layout = getSubagentListLayout(mode)
+
+  return ui.col(layout.root, [
     header,
     ui.divider(),
-    ui.col(LIST_COL, listChildren),
+    ui.col(layout.list, listChildren),
   ])
 }

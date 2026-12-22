@@ -4,8 +4,11 @@ import {
   buildPillSummary,
   collectSubagents,
   computeElapsedMs,
+  extractLeadSummary,
+  extractReasoningActivity,
   extractSubagentPreview,
   formatDuration,
+  formatToolActivity,
   formatToolSummary,
   isSubagentSort,
   partitionVisibleSubagents,
@@ -13,6 +16,7 @@ import {
   subagentTimestamp,
   type BackgroundTask,
   type SubagentDataSource,
+  type SubagentWaitingState,
 } from "../src/subagents"
 import { getSubagentListLayout } from "../gui/layout"
 
@@ -43,6 +47,8 @@ function makeSource(opts: {
   family?: string[]
   statuses?: Record<string, "idle" | "running">
   messages?: Record<string, SessionMessageInfo[]>
+  waiting?: Record<string, SubagentWaitingState>
+  summaries?: Record<string, string>
 }): SubagentDataSource {
   const map = new Map((opts.sessions ?? []).map((s) => [s.id, s]))
   return {
@@ -51,6 +57,8 @@ function makeSource(opts: {
     get: (id) => map.get(id),
     status: (id) => opts.statuses?.[id] ?? "idle",
     messages: (id) => opts.messages?.[id] ?? [],
+    waiting: opts.waiting ? (id) => opts.waiting?.[id] : undefined,
+    summary: opts.summaries ? (id) => opts.summaries?.[id] : undefined,
   }
 }
 
@@ -77,6 +85,178 @@ describe("formatToolSummary", () => {
       "webfetch opencode.ai/docs/plugins/",
     )
     expect(formatToolSummary("custom_tool", {})).toBe("custom_tool")
+  })
+
+  test("handles execute scripts and partial streaming JSON safely without throwing", () => {
+    expect(
+      formatToolSummary("execute", {
+        code: "// query issues\nconst res = await tools.linear.search({ query: 'auth' })\nreturn res",
+      }),
+    ).toBe("execute: tools.linear.search")
+    expect(
+      formatToolSummary("execute", {
+        code: 'await tools["slack"]["post-message"]({ channel: "eng" })',
+      }),
+    ).toBe("execute: tools.slack.post-message")
+    expect(formatToolSummary("shell", '{"command":"pytest tests/a.py')).toBe(
+      "shell: pytest tests/a.py",
+    )
+    expect(formatToolSummary("read", '{"path":')).toBe("read")
+  })
+})
+
+describe("formatToolActivity", () => {
+  test("formats built-in tool calls as readable activity with prose or code kind", () => {
+    expect(formatToolActivity("shell", { command: "bun test" })).toEqual({
+      text: "Running bun test",
+      kind: "code",
+    })
+    expect(formatToolActivity("read", { path: "/Users/charlie/code/app/src/gui.tsx" })).toEqual({
+      text: "Reading src/gui.tsx",
+      kind: "prose",
+    })
+    expect(formatToolActivity("edit", { path: "/Users/charlie/code/app/src/gui.tsx" })).toEqual({
+      text: "Editing src/gui.tsx",
+      kind: "prose",
+    })
+    expect(formatToolActivity("write", { path: "/Users/charlie/code/app/src/new.ts" })).toEqual({
+      text: "Writing src/new.ts",
+      kind: "prose",
+    })
+    expect(formatToolActivity("grep", { pattern: "ComposerPill" })).toEqual({
+      text: 'Searching "ComposerPill"',
+      kind: "prose",
+    })
+    expect(formatToolActivity("glob", { pattern: "src/**/*.ts" })).toEqual({
+      text: "Finding src/**/*.ts",
+      kind: "prose",
+    })
+    expect(formatToolActivity("webfetch", { url: "https://opencode.ai/docs/plugins/" })).toEqual({
+      text: "Fetching opencode.ai/docs/plugins/",
+      kind: "prose",
+    })
+    expect(formatToolActivity("websearch", { query: "temporal retry" })).toEqual({
+      text: "Searching web: temporal retry",
+      kind: "prose",
+    })
+    expect(formatToolActivity("skill", { id: "systematic-debugging" })).toEqual({
+      text: "Loading skill systematic-debugging",
+      kind: "prose",
+    })
+    expect(formatToolActivity("subagent", { description: "Audit auth" })).toEqual({
+      text: "Subagent: Audit auth",
+      kind: "prose",
+    })
+  })
+
+  test("extracts Code Mode targets from execute scripts past comments", () => {
+    expect(
+      formatToolActivity("execute", {
+        code: "const items = await tools.linear.search({ query: 'bug' })\nreturn items",
+      }),
+    ).toEqual({
+      text: "Running tools.linear.search",
+      kind: "code",
+    })
+    expect(
+      formatToolActivity("execute", {
+        code: '/* block comment\n   about tools.fake.ignored */\n// line comment\nfetch("https://example.com/status")',
+      }),
+    ).toEqual({
+      text: 'Running fetch("https://example.com/status")',
+      kind: "code",
+    })
+    expect(
+      formatToolActivity("execute", {
+        code: 'await tools["linear"]["search-issues"]({ limit: 5 })',
+      }),
+    ).toEqual({
+      text: "Running tools.linear.search-issues",
+      kind: "code",
+    })
+  })
+
+  test("extracts known targets from partial streaming JSON strings without throwing", () => {
+    expect(formatToolActivity("shell", '{"command":"pytest tests/a.py')).toEqual({
+      text: "Running pytest tests/a.py",
+      kind: "code",
+    })
+    expect(formatToolActivity("read", '{"path":')).toEqual({
+      text: "Reading file",
+      kind: "prose",
+    })
+    expect(
+      formatToolActivity(
+        "execute",
+        '{"code":"// search\\nconst x = await tools.linear.search({ query: \\"hi',
+      ),
+    ).toEqual({
+      text: "Running tools.linear.search",
+      kind: "code",
+    })
+  })
+})
+
+describe("extractReasoningActivity", () => {
+  test("prefers the latest bold heading in reasoning text", () => {
+    const text = [
+      "**Inspecting middleware**",
+      "Checking how session cookies are parsed.",
+      "",
+      "**Verifying token refresh path**",
+      "Looking at retries in src/auth.ts.",
+    ].join("\n")
+    expect(extractReasoningActivity(text)).toBe("Verifying token refresh path")
+  })
+
+  test("falls back to the last non-empty stripped line when there is no bold heading", () => {
+    expect(extractReasoningActivity("Checking callers...\nInspecting `src/auth.ts` now.")).toBe(
+      "Inspecting src/auth.ts now.",
+    )
+    expect(extractReasoningActivity("I found **no** issues in the first pass.")).toBe(
+      "I found no issues in the first pass.",
+    )
+  })
+
+  test("returns undefined on blank text", () => {
+    expect(extractReasoningActivity("")).toBeUndefined()
+    expect(extractReasoningActivity("   \n\t  ")).toBeUndefined()
+  })
+})
+
+describe("extractLeadSummary", () => {
+  test("strips markdown and skips headings, separators, fences, raw paths, and metadata", () => {
+    const raw = [
+      "# Summary",
+      "---",
+      "```ts",
+      "const ignored = true",
+      "```",
+      "- `/Users/charlie/work/foo.ts`",
+      "- Fixed **race condition** in [`auth.ts`](https://example.com/auth) by guarding reconnects.",
+      "",
+      "**Validation:** bun test passed",
+      "Confidence: 9/10",
+    ].join("\n")
+
+    expect(extractLeadSummary(raw)).toBe(
+      "Fixed race condition in auth.ts by guarding reconnects.",
+    )
+  })
+
+  test("skips trailing metadata when earlier takeaway exists and falls back cleanly on short lines", () => {
+    const withMetadataOnlyAfter = [
+      "## Findings",
+      "All 4 retry policies now cap backoff at 30 seconds.",
+      "**Validation:** 12 tests passed",
+      "Confidence: 9/10",
+    ].join("\n")
+    expect(extractLeadSummary(withMetadataOnlyAfter)).toBe(
+      "All 4 retry policies now cap backoff at 30 seconds.",
+    )
+
+    expect(extractLeadSummary("Done.")).toBe("Done.")
+    expect(extractLeadSummary("   \n---\n   ")).toBeUndefined()
   })
 })
 
@@ -130,7 +310,8 @@ describe("extractSubagentPreview", () => {
     ]
 
     const preview = extractSubagentPreview(messages, "running")
-    expect(preview.currentActivity).toBe("shell: bun test")
+    expect(preview.currentActivity).toBe("Running bun test")
+    expect(preview.activityKind).toBe("code")
     expect(preview.toolCount).toBe(5)
     expect(preview.recentTools).toHaveLength(4)
     expect(preview.recentTools[0].id).toBe("t2")
@@ -142,7 +323,7 @@ describe("extractSubagentPreview", () => {
     })
   })
 
-  test("extracts latest text tail and truncates long output cleanly", () => {
+  test("extracts latest text tail and uses lead summary for finished currentActivity", () => {
     const longLines = Array.from({ length: 12 }, (_, i) => `Line ${i + 1}: findings detail`).join("\n")
     const messages: SessionMessageInfo[] = [
       {
@@ -159,10 +340,98 @@ describe("extractSubagentPreview", () => {
     expect(preview.latestText).toBeDefined()
     expect(preview.latestText!.startsWith("…")).toBe(true)
     expect(preview.latestText).toContain("Line 12: findings detail")
-    expect(preview.currentActivity).toBe("Line 12: findings detail")
+    expect(preview.currentActivity).toBe("Line 1: findings detail")
+    expect(preview.activityKind).toBe("prose")
   })
 
-  test("reports Thinking when running with reasoning and no active tool", () => {
+  test("surfaces reasoning heading while running and falls back to Thinking when blank", () => {
+    const withHeading: SessionMessageInfo[] = [
+      {
+        id: "msg_1",
+        type: "assistant",
+        agent: "explore",
+        model: { providerID: "openai", modelID: "gpt-6" } as never,
+        time: { created: 1_000 },
+        content: [{ type: "reasoning", text: "**Checking callers**\nReading imports..." }],
+      },
+    ]
+
+    const headingPreview = extractSubagentPreview(withHeading, "running")
+    expect(headingPreview.currentActivity).toBe("Checking callers")
+    expect(headingPreview.activityKind).toBe("prose")
+
+    const blankReasoning: SessionMessageInfo[] = [
+      {
+        id: "msg_2",
+        type: "assistant",
+        agent: "explore",
+        model: { providerID: "openai", modelID: "gpt-6" } as never,
+        time: { created: 1_000 },
+        content: [{ type: "reasoning", text: "   " }],
+      },
+    ]
+
+    const blankPreview = extractSubagentPreview(blankReasoning, "running")
+    expect(blankPreview.currentActivity).toBe("Thinking…")
+    expect(blankPreview.activityKind).toBe("prose")
+  })
+
+  test("prioritizes waiting states over active tools", () => {
+    const messages: SessionMessageInfo[] = [
+      {
+        id: "msg_1",
+        type: "assistant",
+        agent: "general",
+        model: { providerID: "openai", modelID: "gpt-6" } as never,
+        time: { created: 1_000 },
+        content: [
+          {
+            type: "tool",
+            id: "t1",
+            name: "shell",
+            state: { status: "running", input: { command: "rm -rf /tmp/x" }, metadata: {} },
+            time: { created: 1_100, ran: 1_150 },
+          },
+        ],
+      },
+    ]
+
+    const permPreview = extractSubagentPreview(messages, "running", { waiting: "permission" })
+    expect(permPreview.currentActivity).toBe("Waiting for approval")
+    expect(permPreview.activityKind).toBe("prose")
+
+    const questionPreview = extractSubagentPreview(messages, "running", { waiting: "question" })
+    expect(questionPreview.currentActivity).toBe("Waiting for answer")
+    expect(questionPreview.activityKind).toBe("prose")
+  })
+
+  test("extracts target from streaming tool calls with partial JSON input", () => {
+    const messages: SessionMessageInfo[] = [
+      {
+        id: "msg_1",
+        type: "assistant",
+        agent: "general",
+        model: { providerID: "openai", modelID: "gpt-6" } as never,
+        time: { created: 1_000 },
+        content: [
+          {
+            type: "tool",
+            id: "t1",
+            name: "shell",
+            state: { status: "streaming", input: '{"command":"pytest tests/a.py' } as never,
+            time: { created: 1_100 },
+          } as never,
+        ],
+      },
+    ]
+
+    const preview = extractSubagentPreview(messages, "running")
+    expect(preview.currentActivity).toBe("Running pytest tests/a.py")
+    expect(preview.activityKind).toBe("code")
+    expect(preview.recentTools[0]?.summary).toBe("shell: pytest tests/a.py")
+  })
+
+  test("keeps latest tool activity visible between tool calls instead of flashing stale earlier text", () => {
     const messages: SessionMessageInfo[] = [
       {
         id: "msg_1",
@@ -170,15 +439,72 @@ describe("extractSubagentPreview", () => {
         agent: "explore",
         model: { providerID: "openai", modelID: "gpt-6" } as never,
         time: { created: 1_000 },
-        content: [{ type: "reasoning", text: "Checking callers..." }],
+        content: [
+          { type: "text", text: "Let me inspect the source files first." },
+          {
+            type: "tool",
+            id: "t1",
+            name: "read",
+            state: { status: "completed", input: { path: "/repo/src/a.ts" }, content: [{ type: "text", text: "ok" }] },
+            time: { created: 1_100, completed: 1_200 },
+          },
+        ],
       },
     ]
 
     const preview = extractSubagentPreview(messages, "running")
-    expect(preview.currentActivity).toBe("Thinking…")
+    expect(preview.currentActivity).toBe("Last: Reading src/a.ts")
+    expect(preview.activityKind).toBe("prose")
   })
 
-  test("surfaces assistant error message", () => {
+  test("uses options.summary for finished done and interrupted subagents", () => {
+    const messages: SessionMessageInfo[] = [
+      {
+        id: "msg_1",
+        type: "assistant",
+        agent: "general",
+        model: { providerID: "openai", modelID: "gpt-6" } as never,
+        time: { created: 1_000, completed: 2_000 },
+        content: [{ type: "text", text: "# Summary\nRaw markdown text\nConfidence: 9/10" }],
+      },
+    ]
+
+    const donePreview = extractSubagentPreview(messages, "done", {
+      summary: "Fixed the reconnect race and verified all 14 tests pass.",
+    })
+    expect(donePreview.currentActivity).toBe("Fixed the reconnect race and verified all 14 tests pass.")
+    expect(donePreview.activityKind).toBe("prose")
+
+    const interruptedPreview = extractSubagentPreview(messages, "interrupted", {
+      summary: "Stopped after auditing 3 of 5 modules.",
+    })
+    expect(interruptedPreview.currentActivity).toBe("Stopped after auditing 3 of 5 modules.")
+    expect(interruptedPreview.activityKind).toBe("prose")
+  })
+
+  test("uses extractLeadSummary for finished subagents without a cached summary", () => {
+    const messages: SessionMessageInfo[] = [
+      {
+        id: "msg_1",
+        type: "assistant",
+        agent: "explore",
+        model: { providerID: "openai", modelID: "gpt-6" } as never,
+        time: { created: 1_000, completed: 2_000 },
+        content: [
+          {
+            type: "text",
+            text: "# Summary\n- `/Users/charlie/work/foo.ts`\nFound two unused handlers in the router.\n**Validation:** checked references\nConfidence: 8/10",
+          },
+        ],
+      },
+    ]
+
+    const preview = extractSubagentPreview(messages, "done")
+    expect(preview.currentActivity).toBe("Found two unused handlers in the router.")
+    expect(preview.activityKind).toBe("prose")
+  })
+
+  test("surfaces assistant error message on failed runs even without a summary", () => {
     const messages: SessionMessageInfo[] = [
       {
         id: "msg_1",
@@ -194,6 +520,7 @@ describe("extractSubagentPreview", () => {
     const preview = extractSubagentPreview(messages, "failed")
     expect(preview.error).toBe("Rate limit exceeded")
     expect(preview.currentActivity).toBe("Rate limit exceeded")
+    expect(preview.activityKind).toBe("prose")
   })
 
   test("does not report a stale earlier tool error once the subagent finishes cleanly", () => {
@@ -242,6 +569,7 @@ describe("resolveInitialExpanded", () => {
     finishedAt: state === "running" ? undefined : 2_000,
     preview: {
       currentActivity: "",
+      activityKind: "prose" as const,
       recentTools: [],
       toolCount: 0,
     },
@@ -275,6 +603,7 @@ describe("partitionVisibleSubagents", () => {
     finishedAt: state === "running" ? undefined : 2_000,
     preview: {
       currentActivity: "",
+      activityKind: "prose" as const,
       recentTools: [],
       toolCount: 0,
     },
@@ -483,6 +812,47 @@ describe("collectSubagents", () => {
 
     expect(result.map((item) => item.id)).toEqual(["ses_c2"])
   })
+
+  test("threads source.waiting and source.summary into subagent previews", () => {
+    const waitingChild = makeSession({
+      id: "ses_wait",
+      parentID: "ses_root",
+      title: "Waiting task",
+      time: { created: 1_000, busy: 2_000, updated: 2_500 },
+    })
+    const doneChild = makeSession({
+      id: "ses_done",
+      parentID: "ses_root",
+      title: "Done task",
+      outcome: "succeeded",
+      time: { created: 1_000, idle: 3_000, updated: 3_000 },
+    })
+
+    const source = makeSource({
+      sessions: [waitingChild, doneChild],
+      family: ["ses_root", "ses_wait", "ses_done"],
+      statuses: { ses_wait: "running" },
+      waiting: { ses_wait: "permission" },
+      summaries: { ses_done: "Audited auth routes and confirmed CSRF guards are active." },
+    })
+
+    const result = collectSubagents({
+      rootSessionId: "ses_root",
+      background: [],
+      source,
+      includeCompleted: true,
+      now: 5_000,
+    })
+
+    expect(result.find((item) => item.id === "ses_wait")?.preview).toMatchObject({
+      currentActivity: "Waiting for approval",
+      activityKind: "prose",
+    })
+    expect(result.find((item) => item.id === "ses_done")?.preview).toMatchObject({
+      currentActivity: "Audited auth routes and confirmed CSRF guards are active.",
+      activityKind: "prose",
+    })
+  })
 })
 
 describe("buildPillSummary", () => {
@@ -497,6 +867,7 @@ describe("buildPillSummary", () => {
     finishedAt: state === "running" ? undefined : 2_000,
     preview: {
       currentActivity: "",
+      activityKind: "prose" as const,
       recentTools: [],
       toolCount: 0,
     },

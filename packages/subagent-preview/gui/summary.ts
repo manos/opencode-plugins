@@ -1,0 +1,450 @@
+import {
+  formatToolSummary,
+  type SubagentMessageAssistant,
+  type SubagentMessageInfo,
+} from "./subagents"
+
+export interface SummaryModelRef {
+  readonly providerID: string
+  readonly id: string
+}
+
+export interface SummaryCatalogModel {
+  readonly providerID: string
+  readonly id: string
+  readonly name?: string
+  readonly enabled?: boolean
+  readonly status?: string
+  readonly capabilities?: {
+    readonly input?: readonly string[]
+    readonly output?: readonly string[]
+  }
+}
+
+export interface CachedSummaryEntry {
+  readonly text: string
+  readonly anchor: string
+  readonly updatedAt: number
+}
+
+const FAST_MODEL_PATTERNS: readonly RegExp[] = [
+  /gemini.*hydrogen/i,
+  /gemini.*argon/i,
+  /gemini.*flash-lite/i,
+  /gemini.*flash/i,
+  /claude.*haiku/i,
+  /gpt.*luna/i,
+  /gpt.*nano/i,
+  /gpt.*mini/i,
+  /haiku|flash|lite|mini|nano|small|fast/i,
+]
+
+const MAX_TITLE_CHARS = 160
+const MAX_AGENT_CHARS = 64
+const MAX_USER_PROMPT_CHARS = 450
+const MAX_RECENT_TOOLS = 8
+const MAX_TOOLS_SECTION_CHARS = 600
+const MAX_ASSISTANT_OUTPUT_CHARS = 1_800
+const MAX_TOTAL_PROMPT_CHARS = 4_000
+const MAX_SUMMARY_OUTPUT_CHARS = 140
+const DEFAULT_MAX_CACHE_ENTRIES = 200
+
+function isEligibleTextModel(model: SummaryCatalogModel): boolean {
+  if (!model.providerID || !model.id) return false
+  if (model.enabled === false) return false
+  if (model.status && model.status !== "active") return false
+  if (model.capabilities?.output && !model.capabilities.output.includes("text")) return false
+  if (model.capabilities?.input && !model.capabilities.input.includes("text")) return false
+  return true
+}
+
+function rankConcreteFirst(models: readonly SummaryCatalogModel[]): SummaryCatalogModel[] {
+  // Prefer concrete model IDs over "-latest" aliases, which some providers reject on generate.text
+  return [...models].sort((a, b) => {
+    const aAlias = /-latest$/i.test(a.id) ? 1 : 0
+    const bAlias = /-latest$/i.test(b.id) ? 1 : 0
+    if (aAlias !== bAlias) return aAlias - bAlias
+    return b.id.localeCompare(a.id)
+  })
+}
+
+function pickBestFast(models: readonly SummaryCatalogModel[]): SummaryModelRef | null {
+  const ranked = rankConcreteFirst(models)
+  for (const pattern of FAST_MODEL_PATTERNS) {
+    const hit = ranked.find((m) => pattern.test(m.id) || pattern.test(m.name ?? ""))
+    if (hit) {
+      return { providerID: hit.providerID, id: hit.id }
+    }
+  }
+  return null
+}
+
+/**
+ * Selects a fast, lightweight text model for finished subagent summaries.
+ * Prefers a fast model on `preferredProviderID`, then any fast model globally,
+ * then falls back to an eligible concrete text model.
+ */
+export function pickFastSummaryModel(
+  catalog: readonly SummaryCatalogModel[],
+  preferredProviderID?: string,
+): SummaryModelRef | null {
+  const eligible = catalog.filter(isEligibleTextModel)
+  if (eligible.length === 0) return null
+
+  const sameProvider = preferredProviderID
+    ? eligible.filter((m) => m.providerID === preferredProviderID)
+    : []
+
+  if (sameProvider.length > 0) {
+    const fastLocal = pickBestFast(sameProvider)
+    if (fastLocal) return fastLocal
+  }
+
+  const fastGlobal = pickBestFast(eligible)
+  if (fastGlobal) return fastGlobal
+
+  const fallbackPool = sameProvider.length > 0 ? sameProvider : eligible
+  const fallback = rankConcreteFirst(fallbackPool)[0]
+  return { providerID: fallback.providerID, id: fallback.id }
+}
+
+function isAssistantMessage(msg: SubagentMessageInfo): msg is SubagentMessageAssistant {
+  return msg.type === "assistant" && Array.isArray((msg as SubagentMessageAssistant).content)
+}
+
+function extractUserText(msg: SubagentMessageInfo): string | undefined {
+  if (msg.type !== "user") return undefined
+  const record = msg as { readonly text?: unknown; readonly content?: unknown }
+  if (typeof record.text === "string" && record.text.trim().length > 0) {
+    return record.text.trim()
+  }
+  if (Array.isArray(record.content)) {
+    const parts: string[] = []
+    for (const item of record.content) {
+      if (
+        item &&
+        typeof item === "object" &&
+        (item as { readonly type?: unknown }).type === "text" &&
+        typeof (item as { readonly text?: unknown }).text === "string"
+      ) {
+        const trimmed = (item as { readonly text: string }).text.trim()
+        if (trimmed) parts.push(trimmed)
+      }
+    }
+    if (parts.length > 0) return parts.join("\n")
+  }
+  return undefined
+}
+
+/**
+ * Produces a stable cache-invalidation anchor for a subagent's current messages.
+ * Changes whenever a new assistant message or extra part arrives, and falls back
+ * to `finishedAt` when assistant message IDs are missing.
+ */
+export function getSummaryAnchor(
+  messages: readonly SubagentMessageInfo[],
+  finishedAt?: number,
+): string {
+  let assistantCount = 0
+  let totalToolCount = 0
+  let lastAssistant: SubagentMessageAssistant | undefined
+  let lastAnyId: string | undefined
+
+  for (const msg of messages) {
+    const rawId = (msg as { readonly id?: unknown }).id
+    if (typeof rawId === "string" && rawId.trim().length > 0) {
+      lastAnyId = rawId.trim()
+    }
+    if (isAssistantMessage(msg)) {
+      assistantCount += 1
+      lastAssistant = msg
+      for (const part of msg.content) {
+        if (part.type === "tool") totalToolCount += 1
+      }
+    }
+  }
+
+  let partCount = 0
+  let textLen = 0
+  let lastPartSig = ""
+
+  if (lastAssistant) {
+    partCount = lastAssistant.content.length
+    for (const part of lastAssistant.content) {
+      if (part.type === "text") {
+        textLen += part.text.length
+      }
+    }
+    const lastPart = lastAssistant.content[lastAssistant.content.length - 1]
+    if (lastPart) {
+      if (lastPart.type === "tool") {
+        lastPartSig = `tool:${lastPart.id}:${lastPart.state.status}`
+      } else if (lastPart.type === "text") {
+        lastPartSig = `text:${lastPart.text.length}`
+      } else {
+        lastPartSig = `reasoning:${lastPart.text?.length ?? 0}`
+      }
+    }
+  }
+
+  const lastAssistantId =
+    lastAssistant && typeof lastAssistant.id === "string" && lastAssistant.id.trim().length > 0
+      ? lastAssistant.id.trim()
+      : undefined
+
+  const structural = `m${messages.length}:a${assistantCount}:p${partCount}:t${textLen}:u${totalToolCount}:${lastPartSig}`
+
+  if (lastAssistantId) {
+    return `id:${lastAssistantId}:${structural}`
+  }
+
+  if (typeof finishedAt === "number" && Number.isFinite(finishedAt)) {
+    return `ts:${Math.floor(finishedAt)}:${structural}`
+  }
+
+  if (lastAnyId) {
+    return `id:${lastAnyId}:${structural}`
+  }
+
+  return `ts:0:${structural}`
+}
+
+function truncateEnd(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text
+  return `${text.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`
+}
+
+function truncateHeadTail(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text
+  const separator = "\n[...]\n"
+  const available = Math.max(20, maxChars - separator.length)
+  const headChars = Math.ceil(available * 0.58)
+  const tailChars = Math.max(1, available - headChars)
+  return `${text.slice(0, headChars).trimEnd()}${separator}${text.slice(-tailChars).trimStart()}`
+}
+
+const SUMMARY_DIRECTIVE_LINES = [
+  "Summarize what this finished subagent accomplished or found.",
+  "Write one concise plain-text sentence describing the concrete outcome, finding, or where it stopped.",
+  "Keep it under 140 characters so it reads cleanly on a compact card.",
+  "Output ONLY one plain-text sentence with no markdown, no bullets, no surrounding quotes, no leading labels like Summary: or Result:, and no em dashes.",
+] as const
+
+export function buildFinishedSummaryPrompt(input: {
+  readonly title?: string
+  readonly agent?: string
+  readonly state: "done" | "interrupted"
+  readonly messages: readonly SubagentMessageInfo[]
+}): string | null {
+  let firstUserPrompt: string | undefined
+  let latestUserPrompt: string | undefined
+  const toolSummaries: string[] = []
+  let finalAssistantText = ""
+
+  for (const msg of input.messages) {
+    const userText = extractUserText(msg)
+    if (userText) {
+      if (!firstUserPrompt) firstUserPrompt = userText
+      latestUserPrompt = userText
+      continue
+    }
+
+    if (!isAssistantMessage(msg)) continue
+
+    const textParts: string[] = []
+    for (const part of msg.content) {
+      if (part.type === "tool") {
+        const base = formatToolSummary(part.name, part.state.input)
+        const entry = part.state.status === "error" ? `${base} (error)` : base
+        toolSummaries.push(entry)
+      } else if (part.type === "text" && part.text.trim().length > 0) {
+        textParts.push(part.text.trim())
+      }
+    }
+
+    if (textParts.length > 0) {
+      finalAssistantText = textParts.join("\n\n")
+    }
+  }
+
+  if (!finalAssistantText && toolSummaries.length === 0) {
+    return null
+  }
+
+  const sections: string[] = [SUMMARY_DIRECTIVE_LINES.join("\n")]
+
+  const metaLines: string[] = []
+  const cleanTitle = input.title?.replace(/\s+/g, " ").trim()
+  if (cleanTitle) {
+    metaLines.push(`Task: ${truncateEnd(cleanTitle, MAX_TITLE_CHARS)}`)
+  }
+  const cleanAgent = input.agent?.replace(/\s+/g, " ").trim()
+  if (cleanAgent) {
+    metaLines.push(`Agent: ${truncateEnd(cleanAgent, MAX_AGENT_CHARS)}`)
+  }
+  metaLines.push(`State: ${input.state}`)
+  sections.push(metaLines.join("\n"))
+
+  if (firstUserPrompt) {
+    const combinedUser =
+      latestUserPrompt && latestUserPrompt !== firstUserPrompt
+        ? `${firstUserPrompt}\nFollow-up: ${latestUserPrompt}`
+        : firstUserPrompt
+    sections.push(`User prompt:\n${truncateHeadTail(combinedUser, MAX_USER_PROMPT_CHARS)}`)
+  }
+
+  if (toolSummaries.length > 0) {
+    const recent = toolSummaries.slice(-MAX_RECENT_TOOLS)
+    const toolTrail = truncateEnd(recent.map((tool) => `- ${tool}`).join("\n"), MAX_TOOLS_SECTION_CHARS)
+    sections.push(`Recent tools:\n${toolTrail}`)
+  }
+
+  if (finalAssistantText) {
+    const excerpt = truncateHeadTail(finalAssistantText, MAX_ASSISTANT_OUTPUT_CHARS)
+    sections.push(`Final assistant output:\n${excerpt}`)
+  }
+
+  sections.push("One-sentence summary:")
+
+  const prompt = sections.join("\n\n")
+  if (prompt.length <= MAX_TOTAL_PROMPT_CHARS) {
+    return prompt
+  }
+  return truncateHeadTail(prompt, MAX_TOTAL_PROMPT_CHARS)
+}
+
+const SEPARATOR_LINE_RE = /^(?:[-*_]\s*){3,}$/
+const BARE_LABEL_LINE_RE = /^(?:summary|result|outcome|takeaway|tl;dr|tldr)\s*:?$/i
+const LEADING_PREFIX_RE = /^(?:summary|result|outcome|takeaway|tl;dr|tldr)\s*:\s*/i
+const LEADING_LIST_RE = /^(?:[-*+•](?:\s+(?:\[[ xX]\](?:\s+|$))?|$)|\d+[.)](?:\s+|$))/
+
+function stripInlineMarkdown(text: string): string {
+  return text
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/`([^`]*)`/g, "$1")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/__([^_]+)__/g, "$1")
+    .replace(/~~([^~]+)~~/g, "$1")
+    .replace(/(^|[^\w*])\*([^*\n]+)\*(?=$|[^\w*])/g, "$1$2")
+    .replace(/(^|[^\w])_([^_\n]+)_(?=$|[^\w])/g, "$1$2")
+    .replace(/^\*+|\*+$/g, "")
+}
+
+function unwrapOuterQuotes(text: string): string {
+  const pairs: readonly [string, string][] = [
+    ['"', '"'],
+    ["'", "'"],
+    ["`", "`"],
+    ["\u201c", "\u201d"],
+    ["\u2018", "\u2019"],
+  ]
+  for (const [open, close] of pairs) {
+    if (text.length >= 2 && text.startsWith(open) && text.endsWith(close)) {
+      return text.slice(open.length, text.length - close.length).trim()
+    }
+  }
+  return text
+}
+
+function truncateCleanly(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text
+  const limit = Math.max(1, maxChars - 1)
+  const slice = text.slice(0, limit)
+  const lastSpace = slice.lastIndexOf(" ")
+  const cut =
+    lastSpace >= Math.floor(limit * 0.6) && text[limit] !== " "
+      ? slice.slice(0, lastSpace)
+      : slice
+  const cleaned = cut.replace(/[\s.,;:-]+$/, "").trimEnd()
+  return `${cleaned || slice.trimEnd()}…`
+}
+
+export function parseFinishedSummary(raw: string): string | null {
+  let text = raw.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F]/g, " ").trim()
+  if (!text) return null
+
+  const fenceMatch = /^```(?:[a-zA-Z0-9_-]+)?\s*\n?([\s\S]*?)\n?```$/.exec(text)
+  if (fenceMatch) {
+    text = fenceMatch[1].trim()
+  }
+
+  if (text.startsWith("{") && text.endsWith("}")) {
+    try {
+      const parsed = JSON.parse(text) as { summary?: unknown; result?: unknown; text?: unknown }
+      const candidate = parsed.summary ?? parsed.result ?? parsed.text
+      if (candidate === null) return null
+      if (typeof candidate === "string") {
+        text = candidate.trim()
+      }
+    } catch {
+      // Keep raw text when not valid JSON
+    }
+  }
+
+  const lines: string[] = []
+  for (const rawLine of text.split(/\r?\n/)) {
+    const trimmed = rawLine.trim()
+    if (!trimmed || SEPARATOR_LINE_RE.test(trimmed)) continue
+    let cleanedLine = trimmed
+      .replace(/^(?:>\s*)+/, "")
+      .replace(/^#{1,6}(?:\s+|$)/, "")
+      .replace(LEADING_LIST_RE, "")
+      .trim()
+    cleanedLine = stripInlineMarkdown(cleanedLine).trim()
+    if (!cleanedLine || SEPARATOR_LINE_RE.test(cleanedLine)) continue
+    lines.push(cleanedLine)
+  }
+
+  if (lines.length === 0) return null
+  if (lines.length > 1 && BARE_LABEL_LINE_RE.test(lines[0])) {
+    lines.shift()
+  }
+
+  text = lines.join(" ").replace(/\s+/g, " ").trim()
+
+  for (let i = 0; i < 4; i += 1) {
+    const prev = text
+    text = unwrapOuterQuotes(text)
+    text = text.replace(/^(?:>\s*)+/, "").replace(/^#{1,6}(?:\s+|$)/, "").trim()
+    text = text.replace(LEADING_PREFIX_RE, "").trim()
+    text = text.replace(LEADING_LIST_RE, "").trim()
+    text = stripInlineMarkdown(text).trim()
+    if (text === prev) break
+  }
+
+  text = text
+    .replace(/^\s*\u2014+\s*|\s*\u2014+\s*$/g, "")
+    .replace(/\s*\u2014\s*/g, " - ")
+    .replace(/\s+/g, " ")
+    .trim()
+
+  if (!text || SEPARATOR_LINE_RE.test(text)) return null
+
+  return truncateCleanly(text, MAX_SUMMARY_OUTPUT_CHARS)
+}
+
+export function pruneSummaryCache(
+  cache: Readonly<Record<string, CachedSummaryEntry>>,
+  maxEntries = DEFAULT_MAX_CACHE_ENTRIES,
+): Record<string, CachedSummaryEntry> {
+  const limit = Number.isFinite(maxEntries) ? Math.max(0, Math.floor(maxEntries)) : DEFAULT_MAX_CACHE_ENTRIES
+  if (limit === 0) return {}
+
+  const entries = Object.entries(cache)
+  if (entries.length <= limit) {
+    return { ...cache }
+  }
+
+  entries.sort((a, b) => {
+    const timeDiff = b[1].updatedAt - a[1].updatedAt
+    if (timeDiff !== 0) return timeDiff
+    return a[0].localeCompare(b[0])
+  })
+
+  const pruned: Record<string, CachedSummaryEntry> = {}
+  for (const [key, entry] of entries.slice(0, limit)) {
+    pruned[key] = entry
+  }
+  return pruned
+}

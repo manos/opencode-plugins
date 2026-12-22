@@ -16,12 +16,12 @@
   "repository": {
     "type": "git",
     "url": "git+https://github.com/manos/opencode-plugins.git",
-    "directory": "packages/native-notify"
+    "directory": "deprecated/native-notify"
   },
   "bugs": {
     "url": "https://github.com/manos/opencode-plugins/issues"
   },
-  "homepage": "https://github.com/manos/opencode-plugins/tree/main/packages/native-notify#readme",
+  "homepage": "https://github.com/manos/opencode-plugins/tree/main/deprecated/native-notify#readme",
   "type": "module",
   "license": "MIT",
   "publishConfig": {
